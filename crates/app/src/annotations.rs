@@ -49,8 +49,22 @@ pub enum Annotation {
         pairs: Vec<(usize, usize, PairKind)>,
     },
     /// Axis-aligned search box (world space), the grid for docking.
-    DockBox { center: [f32; 3], size: [f32; 3] },
+    DockBox {
+        center: [f32; 3],
+        size: [f32; 3],
+        /// The protein the box moves with.
+        #[serde(default)]
+        anchor: Option<BoxAnchor>,
+    },
     Sphere { center: [f32; 3], radius: f32, label: String },
+}
+
+/// What a docking box is attached to.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BoxAnchor {
+    pub entity: String,
+    /// The protein's rotation (quaternion) when the box was made.
+    pub rotation: [f32; 4],
 }
 
 /// What a click in measure mode builds.
@@ -178,7 +192,7 @@ pub fn box_around(points: &[Vec3], padding: f32) -> Option<Annotation> {
     let (lo, hi) = points.iter().fold((first, first), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
     let center = (lo + hi) * 0.5;
     let size = (hi - lo) + Vec3::splat(2.0 * padding);
-    Some(Annotation::DockBox { center: center.to_array(), size: size.to_array() })
+    Some(Annotation::DockBox { center: center.to_array(), size: size.to_array(), anchor: None })
 }
 
 // ------------------------------------------------------------------ overlay
@@ -336,7 +350,7 @@ pub fn shapes(
                     }
                 }
             }
-            Annotation::DockBox { center, size } => {
+            Annotation::DockBox { center, size, .. } => {
                 let (c, h) = (Vec3::from(*center), Vec3::from(*size) * 0.5);
                 let corner = |i: usize| {
                     c + Vec3::new(
@@ -436,9 +450,16 @@ mod tests {
     #[test]
     fn box_covers_points_with_padding() {
         let pts = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 2.0, 6.0)];
-        let Annotation::DockBox { center, size } = box_around(&pts, 5.0).unwrap() else { panic!() };
+        let Annotation::DockBox { center, size, .. } = box_around(&pts, 5.0).unwrap() else { panic!() };
         assert_eq!(center, [2.0, 1.0, 3.0]);
         assert_eq!(size, [14.0, 12.0, 16.0]);
+    }
+
+    #[test]
+    fn a_box_saved_before_anchors_still_loads() {
+        let old = r#"{"DockBox":{"center":[1.0,2.0,3.0],"size":[4.0,5.0,6.0]}}"#;
+        let a: Annotation = serde_json::from_str(old).unwrap();
+        assert!(matches!(a, Annotation::DockBox { anchor: None, .. }));
     }
 
     #[test]
@@ -450,7 +471,7 @@ mod tests {
 
     #[test]
     fn hidden_annotations_draw_nothing() {
-        let boxed = [Annotation::DockBox { center: [0.0; 3], size: [10.0; 3] }];
+        let boxed = [Annotation::DockBox { center: [0.0; 3], size: [10.0; 3], anchor: None }];
         let (shown, labels) = shapes(&[], &boxed, &[], &[], 0.01, true);
         assert!(!shown.cylinders.is_empty() && labels.len() == 1);
         let (hidden, labels) = shapes(&[], &boxed, &[true], &[], 0.01, true);
@@ -466,7 +487,7 @@ mod tests {
 
     #[test]
     fn a_box_draws_twelve_edges_and_six_faces_and_handles_when_editable() {
-        let boxed = [Annotation::DockBox { center: [1.0, 2.0, 3.0], size: [10.0, 10.0, 10.0] }];
+        let boxed = [Annotation::DockBox { center: [1.0, 2.0, 3.0], size: [10.0, 10.0, 10.0], anchor: None }];
         let (plain, labels) = shapes(&[], &boxed, &[], &[], 0.01, false);
         assert_eq!(plain.cylinders.len(), 12);
         assert_eq!(plain.faces.len(), 6);

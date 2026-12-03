@@ -2,6 +2,7 @@
 //! panel, and the pyKVFinder cavity workflow (inputs → job → cavity entity +
 //! results table).
 
+use crate::viewer::Mark;
 use crate::workspace::{Workspace, muted, section, section_body, section_rows, stat_row};
 use anyhow::{Context as _, Result, anyhow};
 use futures::channel::oneshot;
@@ -27,6 +28,20 @@ use std::time::Duration;
 /// Per-residue measures stored beside a finished ensemble job, so filters on
 /// them work in a later session without recomputing RMSF over every frame.
 const PROPERTIES_FILE: &str = "residue_properties.json";
+/// Rows listed for cavities and poses, and for consensus pockets.
+const ROWS: usize = 12;
+const POCKET_ROWS: usize = 15;
+
+/// A row of the Results panel.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ResultRef {
+    /// Index into the cavity list.
+    Cavity(usize),
+    /// Rank of a consensus pocket.
+    Pocket(usize),
+    /// Rank of a docking pose.
+    Pose(usize),
+}
 
 /// Results of the most recent cavity detection, shown in the Cavities panel.
 #[derive(Clone, Debug)]
@@ -246,6 +261,14 @@ fn parse_filters(args: &Value, mut filter: EnsembleFilter) -> EnsembleFilter {
 }
 
 /// Entity argument as a string, accepting numbers too.
+/// What pyKVFinder can be asked for; a container that fails on a bad number
+/// only says "exited with code 2".
+fn check_kvfinder(s: &Settings) -> Result<()> {
+    anyhow::ensure!(s.probe_out.is_finite() && s.probe_out > 0.0 && s.probe_out <= 20.0, "probe_out must be between 0 and 20 Å, not {}", s.probe_out);
+    anyhow::ensure!(s.volume_cutoff.is_finite() && s.volume_cutoff >= 0.0, "volume_cutoff must be 0 or more (Å³), not {}", s.volume_cutoff);
+    Ok(())
+}
+
 fn entity_key(v: &Value) -> Option<String> {
     match v {
         Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
@@ -263,11 +286,14 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let (tx, rx) = oneshot::channel();
             std::thread::spawn(move || {
-                let _ = tx.send(jobs::docker_version().map_err(|e| format!("{e:#}")));
+                let version = jobs::docker_version().map_err(|e| format!("{e:#}"));
+                let resources = if version.is_ok() { jobs::docker_resources().ok() } else { None };
+                let _ = tx.send((version, resources));
             });
-            if let Ok(result) = rx.await {
+            if let Ok((result, resources)) = rx.await {
                 this.update(cx, |this, cx| {
                     this.docker = Some(result);
+                    this.docker_resources = resources;
                     cx.notify();
                 })
                 .ok();
@@ -320,7 +346,19 @@ impl Workspace {
                 let outcome = match result {
                     _ if cancelled => Err(anyhow!("job {id} was cancelled")),
                     Ok(0) => finish(ws, cx),
-                    Ok(code) => Err(anyhow!("job {id} exited with code {code}; see jobs/{id}/log.txt")),
+                    Ok(code) => {
+                        // Say why, in the tool's words, so the person (or the assistant) can act on it.
+                        let why = ws
+                            .project
+                            .as_ref()
+                            .and_then(|p| p.job(id).ok().flatten().map(|j| p.job_path(&j).join("log.txt")))
+                            .and_then(|log| std::fs::read_to_string(log).ok())
+                            .and_then(|text| jobs::failure_reason(&text));
+                        Err(match why {
+                            Some(why) => anyhow!("job {id} failed: {why} (exit code {code}; full log in jobs/{id}/log.txt)"),
+                            None => anyhow!("job {id} exited with code {code}; see jobs/{id}/log.txt"),
+                        })
+                    }
                     Err(e) => Err(e),
                 };
                 let (status, stored, reply) = match outcome {
@@ -363,10 +401,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<oneshot::Receiver<Result<String>>> {
         let project = self.project.as_ref().context("open or create a project first")?;
-        let (name, structure, transform, structure_id) = {
+        let (name, structure, structure_id) = {
             let viewer = self.viewer.read(cx);
             let e = viewer.entities().get(entity).context("no such entity")?;
-            (e.name.clone(), e.structure.clone(), e.transform, e.structure_id)
+            (e.name.clone(), e.structure.clone(), e.structure_id)
         };
         let polymer = |i: usize| structure.kind(i) == AtomKind::Polymer;
         anyhow::ensure!((0..structure.atoms.len()).any(polymer), "{name} has no polymer atoms to search");
@@ -385,6 +423,7 @@ impl Workspace {
             std::fs::write(dir.join("ligand.pdb"), molecule::write_pdb(&structure, Mat4::IDENTITY, ligand))?;
         }
         let spec = jobs::RunSpec {
+            limits: Default::default(),
             image: jobs::PYKVFINDER,
             project_root: project.root().to_path_buf(),
             job_dir: job.dir(),
@@ -392,7 +431,7 @@ impl Workspace {
             name: format!("openmols-job-{}-{}", job.id, std::process::id()),
         };
         let job_id = job.id;
-        let finish: Finish = Box::new(move |ws, cx| ws.finish_kvfinder(job_id, name, transform, cx));
+        let finish: Finish = Box::new(move |ws, cx| ws.finish_kvfinder(job_id, name, cx));
         Ok(self.run_job(job.id, spec, finish, cx))
     }
 
@@ -410,6 +449,7 @@ impl Workspace {
             volume_cutoff: args["volume_cutoff"].as_f64().map(|v| v as f32).unwrap_or(defaults.volume_cutoff),
             ..defaults
         };
+        check_kvfinder(&settings)?;
         self.start_kvfinder(index, settings, cx)
     }
 
@@ -417,7 +457,6 @@ impl Workspace {
         &mut self,
         job: Id,
         receptor: String,
-        transform: Mat4,
         cx: &mut Context<Self>,
     ) -> Result<(String, Value)> {
         let project = self.project.as_ref().context("project closed")?;
@@ -434,8 +473,6 @@ impl Workspace {
         let index = self.add_structure_to_scene(entry.id, cx)?;
         let entity_name = self.viewer.read(cx).entities()[index].name.clone();
         self.viewer.update(cx, |v, cx| {
-            // Cavities were computed in the receptor's own coordinates.
-            v.set_transform(index, transform, cx);
             v.set_components(
                 vec![Component::new(Target::All, Representation::GaussianSurface, Coloring::Residue)],
                 cx,
@@ -497,40 +534,146 @@ impl Workspace {
         }
     }
 
-    /// Select and focus the residues lining a cavity in the receptor entity.
-    pub fn focus_cavity(&mut self, cavity: usize, cx: &mut Context<Self>) {
-        let Some(results) = &self.cavities else { return };
-        let Some(c) = results.cavities.get(cavity).cloned() else { return };
-        let receptor = results.receptor.clone();
-        let cavity_entity = results.cavity_entity.clone();
-        let viewer = self.viewer.read(cx);
-        let cavity_index = viewer.find_entity(&cavity_entity);
-        let Some(index) = viewer.find_entity(&receptor) else {
-            self.status = Some(format!("Add {receptor} to the scene to inspect its cavities"));
-            cx.notify();
-            return;
+    /// Show a result on the rendered image: load what is missing, mark it and
+    /// label it. The camera stays where it is ("Zoom to" moves it).
+    pub fn show_result(&mut self, result: ResultRef, cx: &mut Context<Self>) {
+        let shown = match result {
+            ResultRef::Cavity(i) => self.mark_cavity(i, cx),
+            ResultRef::Pocket(rank) => self.mark_pocket(rank, cx),
+            ResultRef::Pose(rank) => self.mark_pose(rank, cx),
         };
-        let s = viewer.entities()[index].structure.clone();
-        let atoms: Vec<usize> = s
+        match shown {
+            Ok(message) => {
+                self.shown = Some(result);
+                self.status = Some(message);
+            }
+            Err(e) => {
+                self.shown = None;
+                self.status = Some(format!("{e:#}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// The previous or next row of the list the shown result belongs to.
+    pub fn step_result(&mut self, by: i32, cx: &mut Context<Self>) {
+        let Some(shown) = self.shown else { return };
+        let (rows, at): (Vec<ResultRef>, ResultRef) = match shown {
+            ResultRef::Cavity(_) => {
+                let n = self.cavities.as_ref().map_or(0, |c| c.cavities.len().min(ROWS));
+                ((0..n).map(ResultRef::Cavity).collect(), shown)
+            }
+            ResultRef::Pocket(_) => {
+                let rows = self.ensemble.as_ref().map(|r| {
+                    r.pockets.iter().take(POCKET_ROWS).map(|p| ResultRef::Pocket(p.rank)).collect()
+                });
+                (rows.unwrap_or_default(), shown)
+            }
+            ResultRef::Pose(_) => {
+                let rows = self
+                    .docking
+                    .as_ref()
+                    .map(|d| d.poses.iter().take(ROWS).map(|p| ResultRef::Pose(p.rank)).collect());
+                (rows.unwrap_or_default(), shown)
+            }
+        };
+        let Some(i) = rows.iter().position(|r| *r == at) else { return };
+        let next = (i as i32 + by).rem_euclid(rows.len() as i32) as usize;
+        self.show_result(rows[next], cx);
+    }
+
+    pub fn clear_result(&mut self, cx: &mut Context<Self>) {
+        self.shown = None;
+        self.viewer.update(cx, |v, cx| v.clear_mark(cx));
+        cx.notify();
+    }
+
+    /// Index of the scene object called `name`, adding it from the project if
+    /// it is not there. `find` picks the project structure to add.
+    fn ensure_in_scene(
+        &mut self,
+        name: &str,
+        find: impl Fn(&project::StructureEntry) -> bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(usize, bool)> {
+        if let Some(i) = self.viewer.read(cx).find_entity(name) {
+            return Ok((i, false));
+        }
+        let project = self.project.as_ref().context("no project is open")?;
+        // The newest match: a structure can have been added more than once.
+        let entry = project
+            .structures()?
+            .into_iter()
+            .rev()
+            .find(|s| find(s))
+            .with_context(|| format!("'{name}' is not in the scene or in the project any more"))?;
+        Ok((self.add_structure_to_scene(entry.id, cx)?, true))
+    }
+
+    /// The receptor and the result structure of a job, both in the scene.
+    fn ensure_pair(&mut self, job: Id, receptor: &str, result: &str, cx: &mut Context<Self>) -> Result<(usize, usize)> {
+        let project = self.project.as_ref().context("no project is open")?;
+        let record = project.job(job)?.context("the job record is missing")?;
+        let wanted = record.params["receptor_structure_id"]
+            .as_i64()
+            .or_else(|| record.params["structure_id"].as_i64());
+        let receptor_name = receptor.to_string();
+        let (_, receptor_added) = self.ensure_in_scene(
+            receptor,
+            |s| Some(s.id) == wanted || s.name == receptor_name,
+            cx,
+        )?;
+        let source = move |s: &project::StructureEntry| {
+            s.source.as_deref().and_then(crate::links::result_job) == Some(job)
+        };
+        let (result_index, result_added) = self.ensure_in_scene(result, source, cx)?;
+        // A result that was waiting in the scene for its receptor.
+        if receptor_added && !result_added {
+            let structure = self.viewer.read(cx).entities()[result_index].structure_id;
+            if let Some(id) = structure {
+                self.link_result(result_index, id, cx);
+            }
+        }
+        let receptor_index = self.viewer.read(cx).find_entity(receptor).context("the receptor could not be added")?;
+        Ok((receptor_index, result_index))
+    }
+
+    fn mark_cavity(&mut self, cavity: usize, cx: &mut Context<Self>) -> Result<String> {
+        let results = self.cavities.as_ref().context("no cavity results")?;
+        let c = results.cavities.get(cavity).context("no such cavity")?.clone();
+        let (job, receptor, cavity_entity) = (results.job, results.receptor.clone(), results.cavity_entity.clone());
+        // Drop the previous mark first, so its look is not saved as the original.
+        self.viewer.update(cx, |v, cx| v.clear_mark(cx));
+        let (receptor_index, cavity_index) = self.ensure_pair(job, &receptor, &cavity_entity, cx)?;
+
+        let viewer = self.viewer.read(cx);
+        let found = &viewer.entities()[cavity_index];
+        let points: Vec<usize> = (0..found.structure.atoms.len())
+            .filter(|&a| found.structure.residue_of(a).name == c.id)
+            .collect();
+        let protein = &viewer.entities()[receptor_index];
+        let lining: Vec<usize> = protein
+            .structure
             .residues
             .iter()
-            .filter(|r| {
-                c.residues
-                    .iter()
-                    .any(|l| l.chain == r.chain && l.number == r.number.to_string())
-            })
+            .filter(|r| c.residues.iter().any(|l| l.chain == r.chain && l.number == r.number.to_string()))
             .flat_map(|r| r.atoms.start as usize..r.atoms.end as usize)
             .collect();
-        self.viewer.update(cx, |v, cx| {
-            if let Some(ci) = cavity_index {
-                v.set_visible(ci, true, cx);
-            }
-            v.set_active(index, cx);
-            v.set_selection(atoms.clone(), cx);
-            v.focus_atoms(&atoms, cx);
-        });
-        self.status = Some(format!("{} · {}", cavity_line(&c), c.residue_labels()));
-        cx.notify();
+        let (receptor_name, cavity_name) = (protein.name.clone(), found.name.clone());
+        let (label_entity, label_atoms) = if points.is_empty() {
+            (receptor_name.clone(), lining.clone())
+        } else {
+            (cavity_name.clone(), points.clone())
+        };
+        let mark = Mark {
+            text: format!("{} · {:.0} Å³", c.id, c.volume),
+            label_entity,
+            label_atoms,
+            solo: (!points.is_empty()).then_some((cavity_name, points)),
+            lining: Some((receptor_name, lining)),
+        };
+        self.viewer.update(cx, |v, cx| v.set_mark(mark, cx));
+        Ok(format!("{} · {}", cavity_line(&c), c.residue_labels()))
     }
 
     // ------------------------------------------------------ ensemble pockets
@@ -596,6 +739,7 @@ impl Workspace {
         }
 
         let spec = jobs::RunSpec {
+            limits: Default::default(),
             image: jobs::PYKVFINDER,
             project_root: project.root().to_path_buf(),
             job_dir: job.dir(),
@@ -683,6 +827,11 @@ impl Workspace {
     pub fn refilter_ensemble(&mut self, filter: EnsembleFilter, cx: &mut Context<Self>) -> Result<String> {
         let r = self.ensemble.as_ref().context("no ensemble pocket run to filter")?;
         anyhow::ensure!(
+            !(r.found.is_empty() && r.total_cavities == 0),
+            "job {} found no cavities in any frame, so there is nothing to filter. The structure may have no pockets, or run detect_pockets_ensemble again on another entity",
+            r.job
+        );
+        anyhow::ensure!(
             r.can_refilter(),
             "still reading the cavities of job {} — try again in a moment",
             r.job
@@ -761,7 +910,10 @@ impl Workspace {
             filter.residue_overlap = overlap.clamp(0.05, 1.0);
         }
         let defaults = &self.config.job_defaults;
-        let stride = args["stride"].as_u64().map(|n| n as usize).unwrap_or(defaults.ensemble_stride);
+        let stride = match args.get("stride").filter(|v| !v.is_null()) {
+            Some(v) => v.as_u64().filter(|n| *n >= 1).context("stride must be a whole number, 1 or more (1 = every frame)")? as usize,
+            None => defaults.ensemble_stride.max(1),
+        };
         let settings = defaults.kvfinder.clone();
         self.start_ensemble_pockets(index, settings, filter, stride, cx)
     }
@@ -871,18 +1023,15 @@ impl Workspace {
         .detach();
     }
 
-    /// Jump to the frame where a consensus pocket is largest and select it.
-    pub fn focus_ensemble_pocket(&mut self, rank: usize, cx: &mut Context<Self>) {
-        let Some(r) = &self.ensemble else { return };
-        let Some(p) = r.pockets.iter().find(|p| p.rank == rank).cloned() else { return };
+    /// Show the frame where a consensus pocket is largest, with its residues.
+    fn mark_pocket(&mut self, rank: usize, cx: &mut Context<Self>) -> Result<String> {
+        let r = self.ensemble.as_ref().context("no ensemble pocket results")?;
+        let p = r.pockets.iter().find(|p| p.rank == rank).context("no such pocket")?.clone();
         let entity = r.entity.clone();
-        let viewer = self.viewer.read(cx);
-        let Some(index) = viewer.find_entity(&entity) else {
-            self.status = Some(format!("Add '{entity}' to the scene to inspect its pockets"));
-            cx.notify();
-            return;
-        };
-        let s = viewer.entities()[index].structure.clone();
+        self.viewer.update(cx, |v, cx| v.clear_mark(cx));
+        let wanted = entity.clone();
+        let (index, _) = self.ensure_in_scene(&entity, |s| s.name == wanted, cx)?;
+        let s = self.viewer.read(cx).entities()[index].structure.clone();
         let core: Vec<(String, String)> = p
             .core_residues(0.5)
             .iter()
@@ -895,19 +1044,24 @@ impl Workspace {
             .flat_map(|r| r.atoms.start as usize..r.atoms.end as usize)
             .collect();
         let frame = p.best_frame;
+        let name = self.viewer.read(cx).entities()[index].name.clone();
+        let mark = Mark {
+            text: format!("pocket #{rank} · {:.0}% · frame {}", p.persistence * 100.0, frame + 1),
+            label_entity: name.clone(),
+            label_atoms: atoms.clone(),
+            solo: None,
+            lining: Some((name, atoms)),
+        };
         self.viewer.update(cx, |v, cx| {
-            v.set_active(index, cx);
             v.set_frame(index, frame, cx);
-            v.set_selection(atoms.clone(), cx);
-            v.focus_atoms(&atoms, cx);
+            v.set_mark(mark, cx);
         });
-        self.status = Some(format!(
+        Ok(format!(
             "Pocket #{rank}: {:.0}% persistent, {:.0} Å³ at frame {}",
             p.persistence * 100.0,
             p.max_volume,
             frame + 1
-        ));
-        cx.notify();
+        ))
     }
 
     /// `refilter_ensemble_pockets` tool entry point.
@@ -971,6 +1125,10 @@ impl Workspace {
             r.entity, stats.cavities, stats.frames, stats.frames_with_cavities, stats.max_per_frame, stats.mean_per_frame
         );
         for m in &stats.metrics {
+            if m.n == 0 {
+                out.push_str(&format!("{:<13} {:<7} (no values)  {} missing\n", m.name, m.n, m.missing));
+                continue;
+            }
             out.push_str(&format!(
                 "{:<13} {:<7} {:<6.2} {:<6.2} {:<6.2} {:<6.2} {:<6.2} {}\n",
                 m.name, m.n, m.min, m.percentiles[0], m.percentiles[2], m.percentiles[4], m.max, m.missing
@@ -1014,7 +1172,7 @@ impl Workspace {
                 rows: full
                     .pockets
                     .iter()
-                    .take(15)
+                    .take(POCKET_ROWS)
                     .map(|p| (p.rank, p.persistence, p.max_volume, p.core_residues(0.5).len()))
                     .collect(),
             }
@@ -1109,7 +1267,7 @@ impl Workspace {
                     .flex()
                     .gap_1()
                     .child(
-                        Button::new("apply-filters")
+                        Button::new("apply-filters").tooltip("Merge the cavities again with these rules (no new run)")
                             .label("Apply filters")
                             .primary()
                             .small()
@@ -1117,8 +1275,8 @@ impl Workspace {
                             .on_click(cx.listener(|this, _, _, cx| this.apply_filter_text(cx))),
                     )
                     .child(
-                        Button::new("filters-none")
-                            .label("Show all")
+                        Button::new("filters-none").tooltip("Keep every cavity that was found")
+                            .label("No filters")
                             .small()
                             .disabled(!r.can_refilter)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1131,8 +1289,8 @@ impl Workspace {
                             })),
                     )
                     .child(
-                        Button::new("filters-default")
-                            .label("Paper defaults")
+                        Button::new("filters-default").tooltip("The filters of the published ensemble pocket protocol")
+                            .label("Published filters")
                             .small()
                             .disabled(!r.can_refilter)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1164,7 +1322,8 @@ impl Workspace {
                             .child(format!("#{rank}  {:.0}%", persistence * 100.0)),
                     )
                     .child(format!("{max_volume:.0} Å³ · {residues} res"))
-                    .on_click(cx.listener(move |this, _, _, cx| this.focus_ensemble_pocket(rank, cx))),
+                    .when(self.shown == Some(ResultRef::Pocket(rank)), |d| d.bg(rgb(0x24324d)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.pick_result(ResultRef::Pocket(rank), window, cx))),
             );
         }
         Some(panel)
@@ -1205,11 +1364,18 @@ impl Workspace {
         // copy of FRODOCK (Settings → Tools) needed to build it.
         let project = self.project.as_ref().context("open or create a project first")?;
 
+        let plan = self.next_plan.clone();
         let export = |index: usize| -> Result<(String, String)> {
             let viewer = self.viewer.read(cx);
             let e = viewer.entities().get(index).context("no such entity")?;
+            let chains = plan.as_ref().and_then(|p| {
+                if p.partner1 == e.name { p.chains1.clone() } else if p.partner2 == e.name { p.chains2.clone() } else { None }
+            });
             // Water would be treated as part of the interface.
-            let dry = |i: usize| e.structure.kind(i) != AtomKind::Water;
+            let dry = |i: usize| {
+                e.structure.kind(i) != AtomKind::Water
+                    && chains.as_ref().is_none_or(|k| k.contains(&e.structure.residue_of(i).chain))
+            };
             anyhow::ensure!(
                 (0..e.structure.atoms.len()).any(dry),
                 "{} has no non-water atoms",
@@ -1219,6 +1385,10 @@ impl Workspace {
         };
         let (receptor_name, receptor_pdb) = export(receptor)?;
         let (ligand_name, ligand_pdb) = export(ligand)?;
+        let (receptor_transform, receptor_structure_id) = {
+            let e = &self.viewer.read(cx).entities()[receptor];
+            (e.transform, e.structure_id)
+        };
         if swapped {
             self.dock.receptor = Some(receptor_name.clone());
             self.dock.ligand = Some(ligand_name.clone());
@@ -1232,11 +1402,17 @@ impl Workspace {
             &json!({
                 "entity": format!("{ligand_name} → {receptor_name}"),
                 "receptor": receptor_name,
+                "receptor_structure_id": receptor_structure_id,
+                "receptor_transform": receptor_transform,
                 "ligand": ligand_name,
                 "settings": settings,
             }),
         )?;
         let dir = project.job_path(&job);
+        if let Some(plan) = plan.filter(|p| p.approach == crate::dock_proteins::Approach::Hybrid) {
+            self.hybrid.insert(job.id, plan);
+        }
+        let project = self.project.as_ref().context("open or create a project first")?;
         std::fs::write(dir.join(frodock::RECEPTOR), receptor_pdb)?;
         std::fs::write(dir.join(frodock::LIGAND), ligand_pdb)?;
         if !settings.restraints.is_empty() {
@@ -1246,6 +1422,7 @@ impl Workspace {
             )?;
         }
         let spec = jobs::RunSpec {
+            limits: Default::default(),
             image: jobs::FRODOCK,
             project_root: project.root().to_path_buf(),
             job_dir: job.dir(),
@@ -1314,6 +1491,16 @@ impl Workspace {
             "ligand": ligand,
         });
         self.docking = Some(DockingResults::from_frodock(job, receptor, ligand, entity, &solutions));
+        // A hybrid run goes on to refine the best poses with Rosetta.
+        if let Some(plan) = self.hybrid.remove(&job) {
+            let next = self.continue_hybrid(job, plan, cx);
+            let note = match &next {
+                Ok(_) => "\nRosetta now refines the best poses (see the Jobs tab).".to_string(),
+                Err(e) => format!("\nThe Rosetta stage could not start: {e:#}"),
+            };
+            summary.push_str(&note);
+            self.report_start(next, cx);
+        }
         Ok((summary, value))
     }
 
@@ -1452,7 +1639,7 @@ impl Workspace {
         self.docking = self.project.as_ref().and_then(|p| {
             let jobs = p.jobs().ok()?;
             jobs.iter()
-                .filter(|j| j.tool == "frodock" || j.tool == "autodock")
+                .filter(|j| matches!(j.tool.as_str(), "frodock" | "autodock" | "rosetta"))
                 .find_map(|job| Self::docking_from_job(p, job))
         });
     }
@@ -1472,6 +1659,17 @@ impl Workspace {
             .map(str::to_string)
             // What `finish_frodock` names the structure it saves.
             .unwrap_or_else(|| format!("{ligand} poses"));
+        if job.tool == "rosetta" {
+            let rows: Vec<crate::dock_proteins::PoseJson> = serde_json::from_value(result["poses"].clone()).ok()?;
+            return Some(DockingResults {
+                job: job.id,
+                engine: result["engine"].as_str().unwrap_or("Rosetta").to_string(),
+                receptor: name("receptor"),
+                pose_entity,
+                ligand,
+                poses: rows.into_iter().map(|r| PoseRow { rank: r.rank, label: r.label }).collect(),
+            });
+        }
         if job.tool == "autodock" {
             let poses: Vec<jobs::autodock::Pose> = serde_json::from_value(result["poses"].clone()).ok()?;
             return Some(DockingResults {
@@ -1489,21 +1687,81 @@ impl Workspace {
         Some(DockingResults::from_frodock(job.id, name("receptor"), ligand, pose_entity, &solutions))
     }
 
-    /// Show a docking pose (frame) in the viewer.
-    pub fn show_pose(&mut self, rank: usize, cx: &mut Context<Self>) {
-        let Some(d) = &self.docking else { return };
-        let entity = d.pose_entity.clone();
-        let Some(index) = self.viewer.read(cx).find_entity(&entity) else {
-            self.status = Some(format!("Add '{entity}' to the scene to see the poses"));
-            cx.notify();
-            return;
-        };
+    /// Show a docking pose (a frame of the pose object).
+    fn mark_pose(&mut self, rank: usize, cx: &mut Context<Self>) -> Result<String> {
+        let d = self.docking.as_ref().context("no docking results")?;
+        let (job, receptor, pose_entity) = (d.job, d.receptor.clone(), d.pose_entity.clone());
+        let score = d.poses.iter().find(|p| p.rank == rank).context("no such pose")?.label.clone();
+        self.viewer.update(cx, |v, cx| v.clear_mark(cx));
+        let (_, index) = self.ensure_pair(job, &receptor, &pose_entity, cx)?;
         self.viewer.update(cx, |v, cx| {
-            v.set_active(index, cx);
+            v.set_visible(index, true, cx);
             v.set_frame(index, rank.saturating_sub(1), cx);
         });
-        self.status = Some(format!("Showing docking pose {rank}"));
-        cx.notify();
+        let e = &self.viewer.read(cx).entities()[index];
+        // Label the docked molecule; a protein ligand has no other kind of atom.
+        let mut atoms: Vec<usize> =
+            (0..e.structure.atoms.len()).filter(|&a| e.structure.kind(a) == AtomKind::Ligand).collect();
+        if atoms.is_empty() {
+            atoms = (0..e.structure.atoms.len()).collect();
+        }
+        let mark = Mark {
+            text: format!("pose #{rank} · {score}"),
+            label_entity: e.name.clone(),
+            label_atoms: atoms,
+            solo: None,
+            lining: None,
+        };
+        self.viewer.update(cx, |v, cx| v.set_mark(mark, cx));
+        Ok(format!("Showing docking pose {rank}: {score}"))
+    }
+
+    /// A row was clicked: show it, and give the 3D view the keyboard so the
+    /// arrow keys step through the list.
+    fn pick_result(&mut self, result: ResultRef, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        self.show_result(result, cx);
+        window.focus(&gpui::Focusable::focus_handle(self.viewer.read(cx), cx));
+    }
+
+    /// Previous / next, zoom and clear, shown while a result is marked.
+    pub fn render_result_controls(&mut self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        self.shown?;
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .child(
+                    Button::new("result-prev")
+                        .label("◀ Previous")
+                        .xsmall()
+                        .tooltip("Show the previous result (↑ in the 3D view)")
+                        .on_click(cx.listener(|this, _, _, cx| this.step_result(-1, cx))),
+                )
+                .child(
+                    Button::new("result-next")
+                        .label("Next ▶")
+                        .xsmall()
+                        .tooltip("Show the next result (↓ in the 3D view)")
+                        .on_click(cx.listener(|this, _, _, cx| this.step_result(1, cx))),
+                )
+                .child(
+                    Button::new("result-zoom")
+                        .label("Zoom to")
+                        .xsmall()
+                        .tooltip("Move the camera to the marked result")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.viewer.update(cx, |v, cx| v.zoom_to_mark(cx));
+                        })),
+                )
+                .child(
+                    Button::new("result-clear")
+                        .label("Clear highlight")
+                        .xsmall()
+                        .tooltip("Remove the mark and restore how the objects looked")
+                        .on_click(cx.listener(|this, _, _, cx| this.clear_result(cx))),
+                ),
+        )
     }
 
     // ---------------------------------------------------------------- panels
@@ -1531,7 +1789,7 @@ impl Workspace {
                 .flex_wrap()
                 .gap_1()
                 .child(
-                    Button::new("detect-cavities")
+                    Button::new("detect-cavities").tooltip("Find cavities in the selected object with pyKVFinder")
                         .label("Detect cavities…")
                         .primary()
                         .xsmall()
@@ -1541,7 +1799,7 @@ impl Workspace {
                         })),
                 )
                 .child(
-                    Button::new("ensemble-pockets")
+                    Button::new("ensemble-pockets").tooltip("Find pockets that persist across the frames of an ensemble")
                         .label("Pockets across ensemble…")
                         .xsmall()
                         .disabled(!has_ensemble || !has_project)
@@ -1550,8 +1808,8 @@ impl Workspace {
                         })),
                 )
                 .child(
-                    Button::new("dock-autodock")
-                        .label("Dock (AutoDock)…")
+                    Button::new("dock-autodock").tooltip("Dock a small molecule with AutoDock Vina or AutoDock4")
+                        .label("Dock a molecule…")
                         .primary()
                         .xsmall()
                         .disabled(entities < 2 || !has_project)
@@ -1560,8 +1818,17 @@ impl Workspace {
                         })),
                 )
                 .child(
-                    Button::new("dock")
-                        .label("Dock (FRODOCK)…")
+                    Button::new("dock-proteins")
+                        .label("Dock proteins…")
+                        .primary()
+                        .xsmall()
+                        .disabled(entities < 2 || !has_project)
+                        .tooltip("Guided protein-protein docking: Rosetta, FRODOCK, or both. Asks what you know, then recommends")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_dock_proteins(None, window, cx))),
+                )
+                .child(
+                    Button::new("dock").tooltip("Fast rigid protein-protein search with FRODOCK alone, with its own options")
+                        .label("FRODOCK only…")
                         .xsmall()
                         .disabled(entities < 2 || !has_project)
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1583,15 +1850,15 @@ impl Workspace {
         }
         if !blockers.is_empty() {
             panel = panel.child(
-                Button::new("jobs-load-example")
+                Button::new("jobs-load-example").tooltip("Load a protein and its inhibitor, ready to dock")
                     .label("Load the example (ready to dock)")
                     .xsmall()
                     .on_click(cx.listener(|this, _, _, cx| this.load_example(cx))),
             );
         } else {
             panel = panel.child(
-                Button::new("docking-view")
-                    .label("Docking view")
+                Button::new("docking-view").tooltip("Redraw receptor and ligand so the binding site is easy to read")
+                    .label("Style for docking")
                     .xsmall()
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Err(e) = this.docking_view(cx) {
@@ -1605,7 +1872,11 @@ impl Workspace {
         let Some(project) = &self.project else { return panel };
         for job in project.jobs().unwrap_or_default().into_iter().take(6) {
             let id = job.id;
-            let label = jobs::tool(&job.tool).map(|t| t.label).unwrap_or(&job.tool);
+            let label = if job.tool == jobs::molbuild::TOOL {
+                "Build 3D shape"
+            } else {
+                jobs::tool(&job.tool).map(|t| t.label).unwrap_or(&job.tool)
+            };
             let target = job.params["entity"].as_str().unwrap_or_default();
             let running = self.running.contains_key(&id);
             let status = if running { "running" } else { job.status.as_str() };
@@ -1629,7 +1900,7 @@ impl Workspace {
                             .child(div().text_color(rgb(color)).child(status.to_string()))
                             .when(running, |el| {
                                 el.child(
-                                    Button::new(("cancel-job", id as usize))
+                                    Button::new(("cancel-job", id as usize)).tooltip("Stop this job")
                                         .label("Cancel")
                                         .ghost()
                                         .xsmall()
@@ -1639,7 +1910,30 @@ impl Workspace {
                     ),
             );
             if running {
-                let tail = jobs::log_tail(&project.job_path(&job).join("log.txt"), 3);
+                let dir = project.job_path(&job);
+                let mut tail = jobs::log_tail(&dir.join("log.txt"), 3);
+                // Before the job starts, the image may be downloading or building.
+                if tail.trim().is_empty() {
+                    tail = ["pull.log", "build.log"]
+                        .iter()
+                        .map(|f| jobs::log_tail(&dir.join(f), 2))
+                        .find(|t| !t.trim().is_empty())
+                        .map(|t| format!("preparing the tool image: {t}"))
+                        .unwrap_or_default();
+                }
+                if job.tool == "rosetta" && job.params["kind"] == "docking" {
+                    let total = job.params["settings"]["decoys"].as_u64().unwrap_or(0) as usize;
+                    let done = jobs::rosetta::progress(&dir);
+                    let began = std::fs::metadata(dir.join(jobs::rosetta::DECOY_DIR))
+                        .and_then(|m| m.created())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .map_or(0.0, |d| d.as_secs_f64());
+                    let left = jobs::rosetta::remaining_seconds(done, total, began)
+                        .map(|s| format!(" · about {} left", crate::dock_proteins::hours(s)))
+                        .unwrap_or_default();
+                    row = row.child(div().text_xs().child(format!("{done} of {total} decoys{left}")));
+                }
                 if !tail.trim().is_empty() {
                     row = row.child(div().text_xs().text_color(muted()).child(tail));
                 }
@@ -1689,7 +1983,7 @@ impl Workspace {
                 .text_color(muted())
                 .child(format!("{} · {} onto {} · job #{} · click a pose to show it", d.engine, d.ligand, d.receptor, d.job)),
         );
-        for s in d.poses.iter().take(12) {
+        for s in d.poses.iter().take(ROWS) {
             let rank = s.rank;
             panel = panel.child(
                 div()
@@ -1704,7 +1998,8 @@ impl Workspace {
                     .hover(|s| s.bg(rgb(0x2c3039)))
                     .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(format!("#{rank}")))
                     .child(s.label.clone())
-                    .on_click(cx.listener(move |this, _, _, cx| this.show_pose(rank, cx))),
+                    .when(self.shown == Some(ResultRef::Pose(rank)), |d| d.bg(rgb(0x24324d)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.pick_result(ResultRef::Pose(rank), window, cx))),
             );
         }
         let job = d.job;
@@ -1713,13 +2008,13 @@ impl Workspace {
                 .flex()
                 .gap_1()
                 .child(
-                    Button::new("dock-load-poses")
-                        .label("Load poses")
+                    Button::new("dock-load-poses").tooltip("Add the poses of this run to the scene, attached to the receptor")
+                        .label("Show poses in scene")
                         .xsmall()
                         .on_click(cx.listener(move |this, _, _, cx| this.load_job_poses(job, cx))),
                 )
                 .child(
-                    Button::new("dock-open-folder")
+                    Button::new("dock-open-folder").tooltip("Open the folder with the raw input and output files")
                         .label("Open job folder")
                         .xsmall()
                         .on_click(cx.listener(move |this, _, _, cx| this.open_job_folder(job, cx))),
@@ -1779,7 +2074,7 @@ impl Workspace {
                 .text_color(muted())
                 .child(format!("{} · job #{} · click to inspect lining residues", results.receptor, results.job)),
         );
-        for (i, c) in results.cavities.iter().enumerate().take(12) {
+        for (i, c) in results.cavities.iter().enumerate().take(ROWS) {
             panel = panel.child(
                 div()
                     .id(("cavity", i))
@@ -1798,7 +2093,8 @@ impl Workspace {
                         c.max_depth.unwrap_or(0.0),
                         c.avg_hydropathy.unwrap_or(0.0)
                     ))
-                    .on_click(cx.listener(move |this, _, _, cx| this.focus_cavity(i, cx))),
+                    .when(self.shown == Some(ResultRef::Cavity(i)), |d| d.bg(rgb(0x24324d)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.pick_result(ResultRef::Cavity(i), window, cx))),
             );
         }
         Some(panel)

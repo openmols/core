@@ -31,8 +31,8 @@ multi-model files load as frames with playback.
 
 ### M2 — Posing (Blender-style)
 **G** grabs, **R** rotates, **X/Y/Z** lock an axis, click/Enter confirms,
-Esc cancels, Ctrl+Z/Ctrl+Shift+Z undo and redo. "Apply transform" bakes the
-move into the coordinates; "Export pose" writes the posed structure into the
+Esc cancels, Ctrl+Z/Ctrl+Shift+Z undo and redo. "Make position permanent" bakes the
+move into the coordinates; "Save moved copy to project" writes the posed structure into the
 project as docking input.
 
 ### M3 — Alignment
@@ -97,7 +97,7 @@ The pocket half of the AR-V7 pipeline (Karatzas, Brotzakis & Sarimveis,
   ```
 
   `#` starts a comment, `>`/`<` read as `>=`/`<=`, and an empty list means no
-  filtering. `Show all` and `Paper defaults` are one click. A name that is
+  filtering. `No filters` and `Published filters` are one click. A name that is
   not a built-in metric is read as a per-residue property, so a misspelling
   is reported with the names available rather than silently rejecting every
   cavity.
@@ -263,11 +263,71 @@ test yet). Assistant tools: `measure`, `find_contacts`, `set_dock_box`,
 
 ---
 
+## Results stay with their protein, and clearer actions
+
+- Cavities, docking poses and split-off ligands follow the protein they came from, including
+  through undo, reset and superposition. The docking box's centre follows too; it cannot rotate,
+  so the app says when the protein has turned. A result moved on its own is marked "moved" and
+  **Reset position** puts it back. Docking jobs record where the receptor was, so a run that
+  finishes after you moved it still lands on it. Jobs from before this assume it had not moved.
+- Clicking a cavity, pocket or pose loads what is missing, marks and labels it, and leaves the
+  camera alone; previous / next (↑ ↓) step through, **Zoom to** moves the camera on request.
+- An action bar under the 3D view replaces the per-row and Scene-tab buttons; "Align" became
+  **Superpose onto…**, which names both objects. One undo history covers moves and removals.
+- Every button has a tooltip; **?** lists the controls.
+
+## Adding molecules
+
+One **+ Add molecule…** button for SMILES and files. SMILES (and flat 2D drawings) get a 3D
+shape from RDKit in the AutoDock image: one conformer, not a conformer search; salts are
+dropped and unspecified stereocentres are reported. Small-molecule CIF and V3000 are read
+natively. Not covered: MOL2, crystal symmetry expansion, more than 25 molecules per SDF.
+*Verified in the container: aspirin from SMILES through docking's ligand preparation; a flat
+drawing keeps its stereochemistry.*
+
+---
+
+## Protein–protein docking with Rosetta
+
+`Dock proteins…` (Jobs tab) is one guided dialog over three engines. What it does, and what was
+measured with Rosetta 2025.51 (image `rosettacommons/rosetta:serial-420`) on a 24-thread laptop:
+
+- **Methods:** refine in place (`-docking_local_refine`), local search (`-dock_pert 3 8`), global
+  search (`-randomize1 -randomize2 -spin`), and a hybrid where FRODOCK's best poses are refined.
+  Ensembles: several frames of a partner become several starting poses, ranked together.
+- **Ranking uses the interface score `I_sc`.** On barnase–barstar, the lowest *total* score was a wrong
+  pose (7.9 Å off) and the best `I_sc` was the right one (1.1 Å). `InterfaceAnalyzer` then gives
+  binding energy, buried area and unsatisfied H-bonds; it also scores a hand-placed pair in seconds.
+- **Cost, measured:** about 12 s per decoy for 199 residues and 80 s for 791 (SARS-CoV-2 RBD with
+  ACE2), and 623 s for 3,924 residues (SARS-CoV-2 spike trimer with a 24-chain Aβ42 filament frame;
+  about 15 min per process including start-up, 1.9 GB; prepacking it took 83 s). A power law through the
+  first two predicted 730 s for the third. At that size a global search needing thousands of decoys
+  would take days even on 24 threads, which is why the app recommends FRODOCK first. Running 12
+  processes at once was about twice as slow per decoy as running 4 (memory bandwidth and shared
+  cores), so the estimate shows a range. The app corrects it from the first decoys of a run.
+- **What a run looks like, measured:** RBD–ACE2 moved 8 Å and 25° from the crystal pose, 96 local
+  decoys on 12 processes, 908 s (estimated 11–16 min): 42 decoys within 4 Å interface RMSD of the
+  crystal pose, none within 2 Å; 9 of the 10 best by interface score were within 4 Å, the single best
+  was 5.0 Å. So the ranking enriches good poses but 96 decoys do not settle it; 5 decoys from a random
+  start on barnase–barstar found nothing near the native pose. Rosetta practice is hundreds to thousands
+  of decoys, which is what the presets use. A docking score ranks poses; it does not show that a
+  complex forms.
+- **The hybrid stage, run on real data:** the top 2 poses of your earlier FRODOCK job (a 583-residue
+  protein against a 24-chain, 1,008-residue filament frame, 26 chains), 4 decoys, 341 s, ranked with
+  interface scores. FRODOCK poses are exact rigid motions of the ligand sent (fit RMSD 0.0005 Å) and
+  omit hydrogens; the hand-off matches on heavy atoms. The first partner keeps its position (verified: 0.000 Å
+  shift) and the second moves, so poses are attached to the first.
+- **Not yet verified:** the hybrid on a spike-sized pair, the dialogs by hand (they were opened in the real app and drawn correctly, but not clicked through), arm64 images.
+- **Not used yet:** Foundry (RoseTTAFold3 complex prediction, ProteinMPNN, RFdiffusion3), AlphaRED,
+  PatchMAN, PiCAP: see the plan in the repository history.
+
+---
+
 ## File formats
 
 Structures load from PDB (`.pdb`, biological assemblies `.pdb1`…, `.ent`,
-`.brk`), mmCIF (`.cif`, `.mmcif`) and MDL (`.sdf`, `.mol`), each optionally
-gzipped. Short `ATOM`/`HETATM` lines from external tools are padded and given
+`.brk`) and mmCIF (`.cif`, `.mmcif`), each optionally gzipped; small-molecule CIF and
+MDL (`.sdf`, `.mol`), uncompressed. Short `ATOM`/`HETATM` lines from external tools are padded and given
 an element guessed from the atom name, so FRODOCK poses and pyKVFinder cavity
 grids load as they are.
 

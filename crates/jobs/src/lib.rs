@@ -9,6 +9,8 @@
 //! Everything here is blocking; callers run it on a background thread.
 
 pub mod autodock;
+pub mod molbuild;
+pub mod rosetta;
 pub mod frodock;
 pub mod kvfinder;
 
@@ -17,6 +19,19 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+/// Terms of software that is free only under conditions, shown to the user and
+/// accepted by them before the image is downloaded. openmols never accepts on
+/// anyone's behalf and never republishes such images.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Licence {
+    /// Stored in the user's settings once accepted, e.g. `rosetta`.
+    pub key: &'static str,
+    pub name: &'static str,
+    /// What the terms mean in practice, in a sentence or two.
+    pub summary: &'static str,
+    pub url: &'static str,
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ToolImage {
@@ -32,10 +47,24 @@ pub struct ToolImage {
     pub registry: Option<&'static str>,
     pub dockerfile: &'static str,
     pub gpu: bool,
+    /// Platform to pull, e.g. `linux/amd64`; `None` takes the machine's own
+    /// (the image must then publish one for it).
+    pub platform: Option<&'static str>,
+    /// Terms to accept before the first download.
+    pub licence: Option<Licence>,
+    /// Approximate download, MB, for telling the user before they commit.
+    pub download_mb: Option<u32>,
     /// Built from a folder the user supplies (software we must not download
     /// or redistribute).
     pub needs_context: bool,
     pub description: &'static str,
+}
+
+impl ToolImage {
+    /// Published by someone else and only ever pulled: there is no Dockerfile.
+    pub fn pull_only(&self) -> bool {
+        self.dockerfile.is_empty()
+    }
 }
 
 pub const PYKVFINDER: ToolImage = ToolImage {
@@ -45,6 +74,9 @@ pub const PYKVFINDER: ToolImage = ToolImage {
     registry: Some("ghcr.io/openmols/pykvfinder:1"),
     dockerfile: include_str!("../../../docker/pykvfinder/Dockerfile"),
     gpu: false,
+    platform: Some("linux/amd64"),
+    licence: None,
+    download_mb: None,
     needs_context: false,
     description: "Cavity detection and characterisation (GPL-3.0)",
 };
@@ -56,6 +88,9 @@ pub const FRODOCK: ToolImage = ToolImage {
     registry: Some("ghcr.io/openmols/frodock:1"),
     dockerfile: include_str!("../../../docker/frodock/Dockerfile"),
     gpu: false,
+    platform: Some("linux/amd64"),
+    licence: None,
+    download_mb: None,
     needs_context: true,
     description: "Protein-protein docking, built from your own copy (no licence published)",
 };
@@ -67,14 +102,44 @@ pub const AUTODOCK: ToolImage = ToolImage {
     registry: Some("ghcr.io/openmols/autodock:1"),
     dockerfile: include_str!("../../../docker/autodock/Dockerfile"),
     gpu: false,
+    platform: Some("linux/amd64"),
+    licence: None,
+    download_mb: None,
     needs_context: false,
     description: "AutoDock Vina and AutoDock4 docking, with covalent (flexible side-chain) docking (Apache-2.0 / GPL-2.0)",
 };
 
+/// Rosetta, from RosettaCommons' own image. Pinned to a weekly release so a
+/// result can be reproduced; `latest` would change under it.
+pub const ROSETTA: ToolImage = ToolImage {
+    tool: "rosetta",
+    label: "Rosetta",
+    tag: "openmols/rosetta:420",
+    registry: Some("rosettacommons/rosetta:serial-420"),
+    dockerfile: "",
+    gpu: false,
+    // Published for amd64 and arm64: Apple-silicon Macs run it natively.
+    platform: None,
+    licence: Some(Licence {
+        key: "rosetta",
+        name: "Rosetta Software Non-Commercial License",
+        summary: "Free for academic and non-commercial use. Commercial use, including fee-for-service work by \
+                  academic groups, needs a paid licence from the University of Washington (license@uw.edu).",
+        url: "https://github.com/RosettaCommons/rosetta/blob/main/LICENSE.md",
+    }),
+    download_mb: Some(2200),
+    needs_context: false,
+    description: "Rosetta protein-protein docking and interface analysis (RosettaCommons image, non-commercial licence)",
+};
+
+/// Images openmols builds and publishes itself.
 pub const TOOLS: &[ToolImage] = &[PYKVFINDER, FRODOCK, AUTODOCK];
 
+/// Images published by others, pulled from their registry, never ours.
+pub const THIRD_PARTY: &[ToolImage] = &[ROSETTA];
+
 pub fn tool(name: &str) -> Option<&'static ToolImage> {
-    TOOLS.iter().find(|t| t.tool == name)
+    TOOLS.iter().chain(THIRD_PARTY).find(|t| t.tool == name)
 }
 
 fn docker() -> Command {
@@ -103,6 +168,26 @@ pub fn docker_version() -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// CPUs and memory (MB) Docker gives its containers, which is less than the
+/// machine has on Docker Desktop. Sizes a run so it does not fail after hours.
+pub fn docker_resources() -> Result<(u32, u32)> {
+    let out = docker()
+        .args(["info", "--format", "{{.NCPU}} {{.MemTotal}}"])
+        .output()
+        .context("asking Docker for its resources")?;
+    if !out.status.success() {
+        bail!("docker info failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    parse_resources(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_resources(text: &str) -> Result<(u32, u32)> {
+    let mut parts = text.split_whitespace();
+    let cpus: u32 = parts.next().and_then(|v| v.parse().ok()).context("no CPU count in docker info")?;
+    let bytes: u64 = parts.next().and_then(|v| v.parse().ok()).context("no memory in docker info")?;
+    Ok((cpus, (bytes / (1024 * 1024)) as u32))
+}
+
 pub fn image_present(image: &ToolImage) -> bool {
     docker()
         .args(["image", "inspect", "--format", "{{.Id}}", image.tag])
@@ -124,8 +209,14 @@ pub fn ensure_image(image: &ToolImage, context: Option<&Path>, log: &Path) -> Re
     }
     if let Some(registry) = image.registry {
         let pull_log = log.with_file_name("pull.log");
-        if pull_image(image, registry, &pull_log).is_ok() {
+        let pulled = pull_image(image, registry, &pull_log);
+        if pulled.is_ok() {
             return Ok(());
+        }
+        if image.pull_only() {
+            let why = std::fs::read_to_string(&pull_log).unwrap_or_default();
+            let why = why.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no details").trim().to_string();
+            bail!("could not download {registry}: {why} (check your network and Docker; details in {})", pull_log.display());
         }
     }
     build_image(image, context, log)
@@ -133,12 +224,18 @@ pub fn ensure_image(image: &ToolImage, context: Option<&Path>, log: &Path) -> Re
 
 /// `docker pull` the published image and tag it with the local name.
 ///
-/// CI publishes linux/amd64; asking for it explicitly lets Apple-silicon Macs
-/// (which run it under emulation) pull it too.
+/// Our own images are published for linux/amd64; asking for it explicitly lets
+/// Apple-silicon Macs (which run it under emulation) pull it too. Images that
+/// publish more platforms leave it to Docker.
 fn pull_image(image: &ToolImage, registry: &str, log: &Path) -> Result<()> {
     let log_file = File::create(log).with_context(|| format!("creating {}", log.display()))?;
-    let status = docker()
-        .args(["pull", "--platform", "linux/amd64", registry])
+    let mut pull = docker();
+    pull.arg("pull");
+    if let Some(platform) = image.platform {
+        pull.args(["--platform", platform]);
+    }
+    let status = pull
+        .arg(registry)
         .stdout(log_file.try_clone()?)
         .stderr(log_file)
         .status()
@@ -162,6 +259,9 @@ fn pull_image(image: &ToolImage, registry: &str, log: &Path) -> Result<()> {
 /// require one: that is the copy of the tool you supply, which openmols never
 /// downloads. Other images build from the Dockerfile alone.
 pub fn build_image(image: &ToolImage, context: Option<&Path>, log: &Path) -> Result<()> {
+    if image.pull_only() {
+        bail!("the {} image is published by its authors and cannot be built here", image.label);
+    }
     if image.needs_context && context.is_none() {
         bail!(
             "the {} image could not be downloaded, and it can only be built from your own copy of the software — set its folder in Settings → Tools",
@@ -209,6 +309,18 @@ pub struct RunSpec {
     pub command: String,
     /// Container name, used to cancel the job.
     pub name: String,
+    pub limits: Limits,
+}
+
+/// What a container may use, and what it can see besides the project.
+#[derive(Clone, Debug, Default)]
+pub struct Limits {
+    /// CPU cores (`docker run --cpus`).
+    pub cpus: Option<u32>,
+    /// Memory ceiling in MB (`docker run --memory`).
+    pub memory_mb: Option<u32>,
+    /// Extra folders to mount: `(host, container)`.
+    pub mounts: Vec<(PathBuf, String)>,
 }
 
 impl RunSpec {
@@ -238,6 +350,15 @@ pub fn run(spec: &RunSpec) -> Result<i32> {
     if spec.image.gpu {
         cmd.args(["--gpus", "all"]);
     }
+    if let Some(cpus) = spec.limits.cpus {
+        cmd.args(["--cpus", &cpus.to_string()]);
+    }
+    if let Some(mb) = spec.limits.memory_mb {
+        cmd.args(["--memory", &format!("{mb}m")]);
+    }
+    for (host, container) in &spec.limits.mounts {
+        cmd.arg("--mount").arg(format!("type=bind,source={},target={container}", host.display()));
+    }
     cmd.args([spec.image.tag, "sh", "-c", &spec.command]);
     let status = cmd
         .stdout(log.try_clone()?)
@@ -260,6 +381,31 @@ pub fn stop(name: &str) -> Result<()> {
         bail!("could not stop container {name}");
     }
     Ok(())
+}
+
+/// Why a job failed, in the words the tool itself used, from its log.
+///
+/// The scripts say it in a few ways: `AutoDock step failed: …`, `ERROR: …`,
+/// argparse's `prog: error: …`, a Python traceback's last line. The first
+/// kind found, last occurrence, wins; otherwise the last line of output.
+pub fn failure_reason(log: &str) -> Option<String> {
+    let lines: Vec<&str> = log
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("[exit code"))
+        .collect();
+    let find = |pick: &dyn Fn(&str) -> Option<String>| lines.iter().rev().find_map(|l| pick(l));
+    let reason = find(&|l| l.split_once("step failed:").map(|(_, r)| r.trim().to_string()))
+        .or_else(|| find(&|l| l.strip_prefix("ERROR:").map(|r| r.trim().to_string())))
+        .or_else(|| find(&|l| l.split_once(": error:").map(|(_, r)| r.trim().to_string())))
+        .or_else(|| {
+            find(&|l| {
+                let (name, _) = l.split_once(':')?;
+                (name.ends_with("Error") || name.ends_with("Exception")).then(|| l.to_string())
+            })
+        })
+        .or_else(|| lines.last().map(|l| l.to_string()))?;
+    Some(reason.chars().take(300).collect())
 }
 
 /// Last `lines` lines of a job log (for the UI).
@@ -306,6 +452,57 @@ mod tests {
         }
     }
 
+    /// Third-party images are pulled from their authors and never published
+    /// by us, so they must not appear in our container workflow.
+    #[test]
+    fn third_party_images_are_pulled_never_published() {
+        let workflow = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/containers.yml"),
+        )
+        .expect("the containers workflow exists");
+        for t in THIRD_PARTY {
+            let registry = t.registry.expect("a third-party image has a registry");
+            assert!(t.pull_only(), "{}: third-party images have no Dockerfile of ours", t.tool);
+            assert!(!registry.starts_with("ghcr.io/openmols"), "{}", t.tool);
+            assert!(!workflow.contains(t.tool), "{} must not be published by our workflow", t.tool);
+            // The local tag names the release the registry tag pins.
+            let release: String = registry.chars().rev().take_while(|c| c.is_ascii_digit()).collect::<String>().chars().rev().collect();
+            assert!(t.tag.ends_with(&format!(":{release}")), "{}: local tag and registry release differ", t.tool);
+            // Terms that bind the user are shown first.
+            assert!(t.licence.is_some(), "{} needs its terms accepted before download", t.tool);
+        }
+    }
+
+    #[test]
+    fn pull_only_images_cannot_be_built() {
+        let log = std::env::temp_dir().join("openmols-pull-only.log");
+        let err = build_image(&ROSETTA, None, &log).unwrap_err().to_string();
+        assert!(err.contains("published by its authors"), "{err}");
+    }
+
+    #[test]
+    fn failures_are_explained_in_the_tools_own_words() {
+        // Logs of real failed jobs.
+        let autodock = "1 molecule converted\nno acrylamide group found in the ligand\nAutoDock step failed: the ligand has no acrylamide group to bond with\n\n[exit code 1]\n";
+        assert_eq!(failure_reason(autodock).unwrap(), "the ligand has no acrylamide group to bond with");
+        let kvfinder = "\nUsage: pyKVFinder [-h] [-v]\n                  (<.pdb> | <.xyz>)\npyKVFinder: error: argument -o/--probe_out: -1.0 is not a positive floating-point.\n\n[exit code 2]\n";
+        assert_eq!(failure_reason(kvfinder).unwrap(), "argument -o/--probe_out: -1.0 is not a positive floating-point.");
+        let rosetta = "prepacking\nERROR: prepacking wrote no structure (see logs/prepack_1.log)\n[exit code 1]";
+        assert_eq!(failure_reason(rosetta).unwrap(), "prepacking wrote no structure (see logs/prepack_1.log)");
+        let python = "Traceback (most recent call last):\n  File \"x.py\", line 3, in <module>\nValueError: could not parse the ligand\n[exit code 1]";
+        assert_eq!(failure_reason(python).unwrap(), "ValueError: could not parse the ligand");
+        // Nothing recognisable: the last thing it said.
+        assert_eq!(failure_reason("starting\nkilled\n[exit code 137]").unwrap(), "killed");
+        assert_eq!(failure_reason("\n[exit code 1]\n"), None);
+    }
+
+    #[test]
+    fn reads_docker_resources() {
+        // What `docker info` printed on the machine this was written on.
+        assert_eq!(parse_resources("24 16300003328\n").unwrap(), (24, 15_544));
+        assert!(parse_resources("nonsense").is_err());
+    }
+
     #[test]
     fn dockerfiles_are_embedded() {
         for t in TOOLS {
@@ -333,6 +530,7 @@ mod tests {
         let root = std::env::temp_dir().join("openmols-jobs-test");
         std::fs::create_dir_all(&root).unwrap();
         let spec = RunSpec {
+            limits: Limits::default(),
             image: PYKVFINDER,
             project_root: root.clone(),
             job_dir: "jobs/1".into(),

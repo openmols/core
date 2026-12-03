@@ -1,4 +1,5 @@
-//! Minimal MDL MOL / SDF (V2000) reader. Reads the first record only.
+//! Minimal MDL MOL / SDF reader (V2000 and V3000). [`parse`] reads one
+//! record; [`records`] splits a file that holds several.
 
 use crate::{Atom, Bond, Element, Residue, Structure};
 use anyhow::{Context, Result, bail};
@@ -12,7 +13,7 @@ pub fn parse(text: &str) -> Result<Structure> {
     let name = lines[0].trim().to_string();
     let counts = lines[3];
     if counts.contains("V3000") {
-        bail!("V3000 MOL files are not supported yet");
+        return parse_v3000(name, &lines);
     }
     let field = |line: &str, range: std::ops::Range<usize>| -> Option<String> {
         line.get(range).map(|s| s.trim().to_string())
@@ -82,6 +83,97 @@ pub fn parse(text: &str) -> Result<Structure> {
     Ok(structure)
 }
 
+/// The records of an SDF file, each parseable on its own. A plain MOL file is
+/// one record.
+pub fn records(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut record = String::new();
+    for line in text.lines() {
+        record.push_str(line);
+        record.push('\n');
+        if line.trim_end() == "$$$$" {
+            out.push(std::mem::take(&mut record));
+        }
+    }
+    if !record.trim().is_empty() {
+        out.push(record);
+    }
+    out
+}
+
+/// Is this a flat drawing rather than a 3D shape?
+pub fn is_flat(structure: &Structure) -> bool {
+    structure.atoms.len() > 3 && structure.atoms.iter().all(|a| a.position.z.abs() < 1e-3)
+}
+
+fn parse_v3000(name: String, lines: &[&str]) -> Result<Structure> {
+    // `M  V30` lines; one ending in `-` continues on the next.
+    let mut joined: Vec<String> = Vec::new();
+    let mut open = false;
+    for line in lines {
+        let Some(body) = line.strip_prefix("M  V30 ") else { continue };
+        let (body, more) = match body.strip_suffix('-') {
+            Some(b) => (b, true),
+            None => (body, false),
+        };
+        match joined.last_mut() {
+            Some(last) if open => last.push_str(body),
+            _ => joined.push(body.to_string()),
+        }
+        open = more;
+    }
+    let section = |what: &str| -> Vec<&str> {
+        joined
+            .iter()
+            .map(|l| l.trim())
+            .skip_while(|l| *l != format!("BEGIN {what}"))
+            .skip(1)
+            .take_while(|l| *l != format!("END {what}"))
+            .collect()
+    };
+
+    let mut structure = Structure { name, ..Default::default() };
+    // V3000 numbers atoms itself, not necessarily 1..n.
+    let mut index = std::collections::HashMap::new();
+    for line in section("ATOM") {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let [id, symbol, x, y, z, ..] = parts[..] else { bail!("bad V3000 atom line: {line}") };
+        let at = |v: &str| v.parse::<f32>().with_context(|| format!("bad coordinate in: {line}"));
+        let element = Element::from_symbol(symbol);
+        let i = structure.atoms.len();
+        index.insert(id.to_string(), i as u32);
+        structure.atoms.push(Atom {
+            name: format!("{}{}", element.symbol(), i + 1),
+            element,
+            position: Vec3::new(at(x)?, at(y)?, at(z)?),
+            residue: 0,
+            hetero: true,
+            serial: i + 1,
+            b_factor: 0.0,
+        });
+    }
+    if structure.atoms.is_empty() {
+        bail!("the V3000 file lists no atoms");
+    }
+    for line in section("BOND") {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let [_, order, a, b, ..] = parts[..] else { bail!("bad V3000 bond line: {line}") };
+        let (Some(&a), Some(&b)) = (index.get(a), index.get(b)) else {
+            bail!("V3000 bond references a missing atom: {line}");
+        };
+        let order = order.parse().with_context(|| format!("bad bond order in: {line}"))?;
+        structure.bonds.push(Bond { a, b, order });
+    }
+    structure.residues.push(Residue {
+        name: "LIG".into(),
+        number: 1,
+        insertion_code: None,
+        chain: String::new(),
+        atoms: 0..structure.atoms.len() as u32,
+    });
+    Ok(structure)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,6 +191,29 @@ mod tests {
 M  END
 $$$$
 ";
+
+    #[test]
+    fn splits_a_file_with_several_molecules() {
+        let two = format!("{ETHANOL}{ETHANOL}");
+        let found = records(&two);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|r| parse(r).unwrap().atoms.len() == 3));
+        assert_eq!(records(ETHANOL.trim_end_matches("$$$$\n")).len(), 1);
+    }
+
+    #[test]
+    fn parses_v3000_with_a_continued_line() {
+        let text = "mol\n  test\n\n  0  0  0     0  0            999 V3000\n\
+M  V30 BEGIN CTAB\nM  V30 COUNTS 3 2 0 0 0\nM  V30 BEGIN ATOM\n\
+M  V30 1 C 0.0 1.5 0.5 0\nM  V30 2 C 0.0 0.0 0.0 0\nM  V30 7 O 1.3 -0.4 -\nM  V30 0.2 0\n\
+M  V30 END ATOM\nM  V30 BEGIN BOND\nM  V30 1 1 1 2\nM  V30 2 2 2 7\nM  V30 END BOND\n\
+M  V30 END CTAB\nM  END\n";
+        let s = parse(text).unwrap();
+        assert_eq!((s.atoms.len(), s.bonds.len()), (3, 2));
+        assert_eq!(s.bonds[1], Bond { a: 1, b: 2, order: 2 });
+        assert!((s.atoms[2].position.z - 0.2).abs() < 1e-6);
+        assert!(!is_flat(&s));
+    }
 
     #[test]
     fn parses_ethanol() {

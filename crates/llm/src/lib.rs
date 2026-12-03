@@ -299,8 +299,58 @@ pub fn chat(
     })
 }
 
-/// List model ids offered by the endpoint (`GET /models`).
-pub fn list_models(provider: &Provider) -> Result<Vec<String>> {
+/// A model an endpoint offers. OpenRouter says what each model costs, takes
+/// and supports; local servers (LM Studio, Ollama) give only the id, so those
+/// fields are `None` there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelInfo {
+    pub id: String,
+    pub name: Option<String>,
+    /// Costs nothing per token.
+    pub free: Option<bool>,
+    /// Accepts images as input.
+    pub vision: Option<bool>,
+    /// Supports tool calls, which the assistant needs to act.
+    pub tools: Option<bool>,
+    pub context: Option<u64>,
+}
+
+/// Read a `GET /models` answer.
+pub fn parse_models(json: &str) -> Result<Vec<ModelInfo>> {
+    let v: Value = serde_json::from_str(json).context("the model list is not JSON")?;
+    let list = v.get("data").and_then(Value::as_array).context("the model list has no data")?;
+    let mut models: Vec<ModelInfo> = list
+        .iter()
+        .filter_map(|m| {
+            let id = m.get("id")?.as_str()?.to_string();
+            let price = |k: &str| m.pointer(&format!("/pricing/{k}")).and_then(Value::as_str).and_then(|p| p.parse::<f64>().ok());
+            // Prices are per token; a router with variable pricing says -1.
+            let free = match (price("prompt"), price("completion")) {
+                (Some(p), Some(c)) => Some(p == 0.0 && c == 0.0),
+                _ => None,
+            };
+            let vision = m
+                .pointer("/architecture/input_modalities")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().any(|x| x == "image"))
+                .or_else(|| m.pointer("/architecture/modality").and_then(Value::as_str).map(|s| s.split("->").next().unwrap_or("").contains("image")));
+            let tools = m.get("supported_parameters").and_then(Value::as_array).map(|a| a.iter().any(|x| x == "tools"));
+            Some(ModelInfo {
+                id,
+                name: m.get("name").and_then(Value::as_str).map(str::to_string),
+                free,
+                vision,
+                tools,
+                context: m.get("context_length").and_then(Value::as_u64),
+            })
+        })
+        .collect();
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(models)
+}
+
+/// List the models offered by the endpoint (`GET /models`).
+pub fn list_models(provider: &Provider) -> Result<Vec<ModelInfo>> {
     let mut request = provider.agent().get(&provider.url("models"));
     if let Some(key) = provider.key() {
         request = request.header("Authorization", &format!("Bearer {key}"));
@@ -313,18 +363,7 @@ pub fn list_models(provider: &Provider) -> Result<Vec<String>> {
     if !status.is_success() {
         bail!("{} returned {status}: {}", provider.name, error_message(&text));
     }
-    let v: Value = serde_json::from_str(&text)?;
-    let mut ids: Vec<String> = v
-        .get("data")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    ids.sort();
-    Ok(ids)
+    parse_models(&text)
 }
 
 fn error_message(body: &str) -> String {
@@ -338,6 +377,35 @@ fn error_message(body: &str) -> String {
                 .map(str::to_string)
         })
         .unwrap_or_else(|| body.chars().take(300).collect())
+}
+
+#[cfg(test)]
+mod model_list_tests {
+    use super::*;
+
+    #[test]
+    fn openrouter_models_say_what_they_cost_take_and_support() {
+        let models = parse_models(include_str!("../tests/fixtures/openrouter_models.json")).unwrap();
+        let get = |id: &str| models.iter().find(|m| m.id == id).unwrap_or_else(|| panic!("{id}"));
+        let paid = get("minimax/minimax-m4");
+        assert_eq!((paid.free, paid.vision, paid.tools), (Some(false), Some(true), Some(true)));
+        assert_eq!(paid.context, Some(1_000_000));
+        assert_eq!(get("amazon/ergo-1.0").vision, Some(false));
+        let free = get("~recursive/flint-latest:free");
+        assert_eq!((free.free, free.vision, free.tools), (Some(true), Some(false), Some(true)));
+        assert_eq!(get("particle-ai/particle-1:free").vision, Some(true));
+        assert_eq!(get("google/lyria-3-pro-preview").tools, Some(false), "free, but no tool calls");
+        // Variable pricing (-1) is not free.
+        assert_eq!(get("~unbiased/pareto-latest").free, Some(false));
+        assert!(models.windows(2).all(|w| w[0].id <= w[1].id));
+    }
+
+    #[test]
+    fn local_servers_give_only_ids() {
+        let models = parse_models(r#"{"object":"list","data":[{"id":"qwen3-8b","object":"model"},{"id":"llama3"}]}"#).unwrap();
+        assert_eq!(models[0], ModelInfo { id: "llama3".into(), name: None, free: None, vision: None, tools: None, context: None });
+        assert!(parse_models("{}").is_err());
+    }
 }
 
 #[cfg(test)]

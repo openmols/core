@@ -280,11 +280,26 @@ impl Project {
         self.root.join(&entry.file)
     }
 
+    /// Forget a structure and delete its file from the project folder.
+    ///
+    /// A saved view of a whole scene survives: it only loses this structure
+    /// (it is detached here, and skipped when the view is opened). An old view
+    /// of this one structure alone has nothing left to show and goes with it.
     pub fn remove_structure(&self, id: Id) -> Result<()> {
-        if let Some(entry) = self.structure(id)? {
-            std::fs::remove_file(self.structure_path(&entry)).ok();
+        for view in self.views()?.into_iter().filter(|v| v.structure_id == Some(id)) {
+            let scene = view.state["entities"].as_array().is_some_and(|e| !e.is_empty());
+            if scene {
+                self.db.execute("UPDATE views SET structure_id = NULL WHERE id = ?1", [view.id])?;
+            }
         }
+        let entry = self.structure(id)?;
         self.db.execute("DELETE FROM structures WHERE id = ?1", [id])?;
+        if let Some(entry) = entry {
+            let path = self.structure_path(&entry);
+            if path.exists() {
+                std::fs::remove_file(&path).with_context(|| format!("deleting {}", path.display()))?;
+            }
+        }
         Ok(())
     }
 
@@ -528,8 +543,15 @@ mod tests {
         let p = Project::open(&root).unwrap();
         assert_eq!(p.structures().unwrap().len(), 2);
         assert_eq!(p.messages(c.id).unwrap()[0]["content"], "hi");
+        // A scene view keeps the rest of its scene; a view of this structure alone goes.
+        p.save_view("scene", Some(s.id), &json!({"entities": [{"structure_id": s.id}, {"structure_id": s2.id}]})).unwrap();
+        let file = p.structure_path(&s);
         p.remove_structure(s.id).unwrap();
-        assert!(p.views().unwrap().is_empty(), "views cascade with their structure");
+        assert!(!file.exists(), "the file is deleted");
+        assert_eq!(p.structures().unwrap().len(), 1);
+        let views = p.views().unwrap();
+        assert_eq!(views.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["scene"]);
+        assert_eq!(views[0].structure_id, None);
         assert!(Project::create(&root, "again").is_err());
 
         let job = p.create_job("pykvfinder", &json!({"entity": "1hsg"})).unwrap();

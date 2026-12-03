@@ -15,6 +15,7 @@ against them or ship their code.
 | [RDKit](https://www.rdkit.org/) | BSD-3-Clause | conda-forge `rdkit` |
 | [Open Babel](https://openbabel.org/) | GPL-2.0 | conda-forge `openbabel` |
 | [pyKVFinder](https://github.com/LBC-LNBio/pyKVFinder) | GPL-3.0 | `docker/pykvfinder/Dockerfile` (pip) |
+| [Rosetta](https://rosettacommons.org/) (RosettaDock, InterfaceAnalyzer) | **Non-commercial** licence; commercial use needs a paid licence | pulled by each user from RosettaCommons' own image `rosettacommons/rosetta`, never published by openmols: see below |
 | [FRODOCK](https://github.com/chaconlab/FRODOCK) | GPL-2.0-or-later notices in about half the sources; none in the core docking code; no top-level `LICENSE` | image published to ghcr.io while we wait for the authors to confirm: see below |
 
 ### Where the images come from
@@ -31,6 +32,22 @@ code is available from the upstream projects and the conda-forge / bioconda pack
 linked above. Anyone redistributing the images should keep this notice with them.
 
 FRODOCK is a special case (see below).
+
+### Rosetta
+
+Rosetta is free for academic and non-commercial use. Commercial use, **including fee-for-service
+work by academic groups**, needs a paid licence from the University of Washington
+(<https://els2.comotion.uw.edu/product/rosetta>, license@uw.edu). The terms are at
+<https://github.com/RosettaCommons/rosetta/blob/main/LICENSE.md>.
+
+openmols does not contain, build or republish Rosetta. The first time you start a docking run that
+uses it, the app shows the licence summary and asks you to accept it; only then does it run
+`docker pull rosettacommons/rosetta:serial-420` (about 2 GB, pinned to a weekly release so results can
+be reproduced). The acceptance is stored in your own settings. The assistant cannot accept it for you.
+
+Other RosettaCommons images are open source and are not used yet: Foundry (RFdiffusion3, RoseTTAFold3,
+ProteinMPNN; BSD-3-Clause), ProteinMPNN and LigandMPNN (MIT), RFdiffusion (BSD). AlphaRED, PiCAP and
+PatchMAN include Rosetta or PyRosetta and would need the same acceptance.
 
 ### FRODOCK
 
@@ -63,6 +80,8 @@ Check the authors' terms before using FRODOCK commercially.
 - Eberhardt et al., *J. Chem. Inf. Model.* 61, 3891 (2021), AutoDock Vina 1.2.
 - Morris et al., *J. Comput. Chem.* 30, 2785 (2009), AutoDock4.
 - Meeko, Forli lab (covalent docking uses its tethered method).
+- Gray et al., *J. Mol. Biol.* 331, 281 (2003), and Marze et al., *Bioinformatics* 34, 3461 (2018), RosettaDock.
+- Chaudhury and Gray, *J. Mol. Biol.* 381, 1068 (2008), ensemble docking.
 - Garzón et al., *Bioinformatics* 25, 2544 (2009), and Ramírez-Aportela et al., *Bioinformatics* 32, 2386 (2016), FRODOCK.
 - Karatzas, Brotzakis and Sarimveis, *J. Chem. Theory Comput.* (2025), the ensemble pocket protocol the pocket workflow follows.
 

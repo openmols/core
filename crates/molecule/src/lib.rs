@@ -7,12 +7,14 @@
 mod bonds;
 pub mod element;
 mod pdb;
-mod sdf;
+pub mod sdf;
 mod write;
 pub mod align;
+pub mod complex;
 pub mod analysis;
 pub mod geometry;
 pub mod secondary;
+pub mod smallcif;
 
 use anyhow::{Context, Result, bail};
 use glam::Vec3;
@@ -101,20 +103,92 @@ pub fn is_pdb_like(lower: &str) -> bool {
     }
 }
 
+/// Largest CIF checked for a small molecule. Crystal files of one molecule are
+/// kilobytes; a macromolecule can be hundreds of megabytes.
+const SMALL_CIF_MAX_BYTES: u64 = 20 * 1024 * 1024;
+
+/// How much of a CIF is read to tell what it holds. The categories that say so
+/// come first in the files the PDB serves.
+const CIF_SNIFF_BYTES: usize = 64 * 1024;
+
+/// Does this CIF text hold diffraction data (reflections) rather than atoms?
+/// The PDB serves these as `XXXX-sf.cif` ("structure factors"), next to the
+/// model's `XXXX.cif`. Model files have `_reflns.` (a summary), never `_refln.`.
+pub fn is_reflection_cif(head: &str) -> bool {
+    let reflections = ["_refln.index_h", "_diffrn_refln.index_h", "_pdbx_refln"]
+        .iter()
+        .any(|tag| head.contains(tag));
+    reflections && !head.contains("_atom_site.") && !head.contains("_atom_site_")
+}
+
+/// The PDB id a reflection file belongs to: `_entry.id`, else the file name
+/// (`7GA8-sf.cif`, `r7ga8sf.ent`).
+fn reflection_entry_id(head: &str, path: &Path) -> Option<String> {
+    let from_entry = head.lines().find_map(|l| {
+        let rest = l.trim().strip_prefix("_entry.id")?;
+        let id = rest.trim().trim_matches(['\'', '"']);
+        (id.len() == 4).then(|| id.to_uppercase())
+    });
+    let from_name = || {
+        let stem = path.file_name()?.to_string_lossy().to_lowercase();
+        let id = stem.split(['-', '_', '.']).next()?;
+        (id.len() == 4 && id.chars().next()?.is_ascii_digit()).then(|| id.to_uppercase())
+    };
+    from_entry.or_else(from_name)
+}
+
+/// Fail with an explanation when a CIF holds reflections, reading only its start.
+fn refuse_reflection_cif(path: &Path) -> Result<()> {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else {
+        return Ok(()); // The parser reports a missing file.
+    };
+    let mut head = Vec::with_capacity(CIF_SNIFF_BYTES);
+    file.take(CIF_SNIFF_BYTES as u64).read_to_end(&mut head).ok();
+    let head = String::from_utf8_lossy(&head);
+    if !is_reflection_cif(&head) {
+        return Ok(());
+    }
+    let fetch = match reflection_entry_id(&head, path) {
+        Some(id) => format!(
+            " Get the model instead: {id}.cif (\"PDBx/mmCIF\" on the RCSB page), or ask the assistant to fetch_pdb {id}."
+        ),
+        None => " Get the model's PDBx/mmCIF or PDB file instead.".to_string(),
+    };
+    bail!(
+        "{} holds X-ray reflection data (structure factors), not atomic coordinates, so there is no model to show.{fetch}",
+        path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+    )
+}
+
 impl Structure {
     /// Load a structure, choosing the parser from the file extension.
     ///
     /// Supported: PDB (`.pdb`, biological assemblies `.pdb1`…, `.ent`,
-    /// `.brk`), mmCIF (`.cif`, `.mmcif`), MDL (`.sdf`, `.mol`), each
-    /// optionally `.gz`.
+    /// `.brk`), mmCIF (`.cif`, `.mmcif`), each optionally `.gz`; small-molecule
+    /// CIF and MDL (`.sdf`, `.mol`), uncompressed.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let lower = path.to_string_lossy().to_lowercase();
+        let compressed = lower.ends_with(".gz");
         let lower = lower.strip_suffix(".gz").unwrap_or(&lower);
+        let is_cif = lower.ends_with(".cif") || lower.ends_with(".mmcif");
+        if is_cif && !compressed {
+            refuse_reflection_cif(path)?;
+        }
+        // A CIF may hold one small molecule rather than a macromolecule. Such
+        // files are small: a large CIF is not read twice to find out.
+        let small_enough = std::fs::metadata(path).is_ok_and(|m| m.len() <= SMALL_CIF_MAX_BYTES);
+        let small_cif = (is_cif && !compressed && small_enough)
+            .then(|| std::fs::read_to_string(path).ok())
+            .flatten()
+            .filter(|text| smallcif::is_small_molecule(text));
         let mut structure = if lower.ends_with(".sdf") || lower.ends_with(".mol") {
             let text = std::fs::read_to_string(path)
                 .with_context(|| format!("reading {}", path.display()))?;
             sdf::parse(&text)?
+        } else if let Some(text) = small_cif {
+            smallcif::parse(&text).with_context(|| format!("reading {}", path.display()))?
         } else if is_pdb_like(lower) || lower.ends_with(".cif") || lower.ends_with(".mmcif") {
             pdb::load(path)?
         } else {

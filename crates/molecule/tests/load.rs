@@ -233,3 +233,15 @@ fn keeps_chain_labels_consistent_across_models() {
     assert_eq!(s.chain_count(), 2, "each copy gets its own chain");
     assert_eq!(s.frame_count(), 3, "models load as frames");
 }
+
+/// The PDB's "structure factors" file (`XXXX-sf.cif`) holds reflections, not
+/// atoms. It must be refused with a way forward, not a parser error.
+#[test]
+fn reflection_cifs_are_refused_with_the_model_to_fetch() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/7GA8-sf-head.cif");
+    let e = Structure::load(&fixture).unwrap_err().to_string();
+    assert!(e.contains("reflection data") && e.contains("7GA8.cif") && e.contains("fetch_pdb 7GA8"), "{e}");
+    // A model file mentions `_reflns.` (a summary) and is not mistaken for one.
+    assert!(!molecule::is_reflection_cif("_reflns.d_resolution_high 1.9\n_atom_site.Cartn_x\n"));
+    assert!(molecule::is_reflection_cif("loop_\n_refln.index_h\n_refln.index_k\n"));
+}

@@ -1,0 +1,119 @@
+[
+ {
+  "tool": "create_project",
+  "args": {
+   "name": "tool-docking"
+  }
+ },
+ {
+  "tool": "fetch_pdb",
+  "args": {
+   "pdb_id": "1HSG"
+  }
+ },
+ {
+  "tool": "split_ligand"
+ },
+ {
+  "tool": "list_entities"
+ },
+ {
+  "tool": "set_dock_box",
+  "args": {
+   "entity": 1,
+   "around": "ligand",
+   "padding": 8
+  }
+ },
+ {
+  "tool": "run_autodock",
+  "args": {
+   "receptor": 0,
+   "ligand": 1,
+   "engine": "vina",
+   "exhaustiveness": 4,
+   "num_modes": 3
+  }
+ },
+ {
+  "tool": "list_docking_poses"
+ },
+ {
+  "tool": "list_entities"
+ },
+ {
+  "tool": "run_autodock",
+  "args": {
+   "receptor": 0,
+   "ligand": 1,
+   "engine": "magic"
+  }
+ },
+ {
+  "tool": "run_autodock",
+  "args": {
+   "receptor": 0,
+   "ligand": 1,
+   "exhaustiveness": 0
+  }
+ },
+ {
+  "tool": "run_autodock",
+  "args": {
+   "receptor": 0,
+   "ligand": 1,
+   "warhead": "banana"
+  }
+ },
+ {
+  "tool": "run_autodock",
+  "args": {
+   "receptor": 0,
+   "ligand": 1,
+   "covalent_residue": "A:CYS:67",
+   "warhead": "acrylamide",
+   "num_modes": 2
+  }
+ },
+ {
+  "tool": "add_molecule",
+  "args": {
+   "smiles": "CC(=O)Oc1ccccc1C(=O)O",
+   "name": "aspirin"
+  }
+ },
+ {
+  "tool": "list_entities"
+ },
+ {
+  "tool": "run_autodock",
+  "args": {
+   "receptor": 0,
+   "ligand": "aspirin",
+   "engine": "vina",
+   "exhaustiveness": 4,
+   "num_modes": 3
+  }
+ },
+ {
+  "tool": "list_docking_poses"
+ },
+ {
+  "tool": "fetch_pdb",
+  "args": {
+   "pdb_id": "3OXC"
+  }
+ },
+ {
+  "tool": "list_entities"
+ },
+ {
+  "tool": "list_docking_poses"
+ },
+ {
+  "tool": "list_docking_poses"
+ },
+ {
+  "tool": "list_entities"
+ }
+]

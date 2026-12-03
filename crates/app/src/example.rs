@@ -94,6 +94,9 @@ impl Workspace {
         };
         self.dock.receptor = Some(names.0.clone());
         self.dock.ligand = Some(names.1.clone());
+        // The inhibitor came out of this protein, so it moves with it.
+        self.viewer
+            .update(cx, |v, cx| v.attach_result(ligand_index, receptor, Mat4::IDENTITY, cx));
         self.docking_view(cx)?;
         self.box_around_ligand(cx);
         self.config.left_tab = LeftTab::Jobs;
@@ -112,7 +115,7 @@ impl Workspace {
             let e = &self.viewer.read(cx).entities()[ligand];
             e.structure.atoms.iter().map(|a| e.transform.transform_point3(a.position)).collect()
         };
-        if let Some(crate::annotations::Annotation::DockBox { center, size }) =
+        if let Some(crate::annotations::Annotation::DockBox { center, size, .. }) =
             crate::annotations::box_around(&points, EXAMPLE_BOX_PADDING)
         {
             self.viewer.update(cx, |v, cx| v.set_dock_box(center, size.map(|s| s.max(20.0)), cx));
@@ -162,7 +165,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn try_split_ligand(&mut self, index: usize, cx: &mut Context<Self>) -> Result<String> {
+    pub(crate) fn try_split_ligand(&mut self, index: usize, cx: &mut Context<Self>) -> Result<String> {
         let (structure, transform, name) = {
             let v = self.viewer.read(cx);
             let e = v.entities().get(index).context("no such entity")?;
@@ -188,16 +191,27 @@ impl Workspace {
             &format!("{ligand_name} (ligand)"),
             Some("split"),
         )?;
+        // Cavities and poses already on this protein move over to its replacement.
+        let followers = self.viewer.read(cx).follower_links(index);
         self.viewer.update(cx, |v, cx| v.remove_entity(index, cx));
-        self.add_structure_to_scene(rest.id, cx)?;
-        self.add_structure_to_scene(lig.id, cx)?;
+        let protein = self.add_structure_to_scene(rest.id, cx)?;
+        let split = self.add_structure_to_scene(lig.id, cx)?;
+        let names = {
+            let v = self.viewer.read(cx);
+            (v.entities()[protein].name.clone(), v.entities()[split].name.clone())
+        };
+        self.viewer.update(cx, |v, cx| {
+            v.take_over(protein, &name, transform, followers, cx);
+            v.attach_result(split, protein, Mat4::IDENTITY, cx);
+        });
         self.dock.receptor = None;
         self.dock.ligand = None;
         if self.dock_pair(cx).is_some() {
             self.docking_view(cx)?;
         }
         Ok(format!(
-            "Split {ligand_name} off {name}: it is now its own entity, so it can be docked or measured against the protein."
+            "Split {ligand_name} off {name}: '{}' (the protein, index {protein}) and '{}' (the ligand, index {split}) are now separate entities, so the ligand can be docked or measured against the protein. Results that were attached to {name} now follow the protein.",
+            names.0, names.1
         ))
     }
 }

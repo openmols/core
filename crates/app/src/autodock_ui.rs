@@ -88,7 +88,7 @@ impl Workspace {
             }
         }
         match crate::annotations::box_around(&points, BOX_PADDING) {
-            Some(crate::annotations::Annotation::DockBox { center, size }) => {
+            Some(crate::annotations::Annotation::DockBox { center, size, .. }) => {
                 (center, size.map(|s| s.max(BOX_MIN)))
             }
             _ => ([0.0; 3], [BOX_MIN; 3]),
@@ -135,16 +135,37 @@ impl Workspace {
         let (ligand_name, ligand_pdb) = export(ligand, &|k| k != AtomKind::Water)?;
 
         let (center, size) = self.autodock_box(receptor, ligand, settings.covalent.as_ref(), cx);
+        // A molecule made from SMILES or read from a file sits wherever its
+        // coordinates say, which is rarely in a binding site.
+        let reach = size.into_iter().fold(0.0f32, f32::max) / 2.0;
+        let on_receptor = {
+            let e = &self.viewer.read(cx).entities()[receptor];
+            let local = e.transform.inverse().transform_point3(glam::Vec3::from(center));
+            (0..e.structure.atoms.len())
+                .filter(|&i| e.structure.kind(i) == AtomKind::Polymer)
+                .any(|i| e.structure.atoms[i].position.distance(local) <= reach)
+        };
+        anyhow::ensure!(
+            on_receptor,
+            "the docking box is not on {receptor_name}: right-click an atom of the binding site and choose \
+             \"Docking box around this atom\", then run again"
+        );
         settings.center = center;
         settings.size = size;
         let command = autodock::command(&settings)?;
         let engine = engine_label(&settings);
+        let (receptor_transform, receptor_structure_id) = {
+            let e = &self.viewer.read(cx).entities()[receptor];
+            (e.transform, e.structure_id)
+        };
 
         let job = project.create_job(
             "autodock",
             &json!({
                 "entity": format!("{ligand_name} → {receptor_name}"),
                 "receptor": receptor_name,
+                "receptor_structure_id": receptor_structure_id,
+                "receptor_transform": receptor_transform,
                 "ligand": ligand_name,
                 "engine": engine,
                 "settings": settings,
@@ -155,6 +176,7 @@ impl Workspace {
         std::fs::write(dir.join(autodock::LIGAND), ligand_pdb)?;
         std::fs::write(dir.join(autodock::COVALENT_PREP_FILE), autodock::COVALENT_PREP)?;
         let spec = jobs::RunSpec {
+            limits: Default::default(),
             image: jobs::AUTODOCK,
             project_root: project.root().to_path_buf(),
             job_dir: job.dir(),
@@ -245,14 +267,38 @@ impl Workspace {
 
     /// `run_autodock` tool.
     pub fn start_autodock_tool(&mut self, args: &Value, cx: &mut Context<Self>) -> Result<oneshot::Receiver<Result<String>>> {
+        // The tool is described as taking a name or an index, as list_entities shows them.
         let find = |key: &Value, what: &str| -> Result<usize> {
-            let key = key.as_str().with_context(|| format!("{what} is required"))?;
+            let key = match key {
+                Value::String(s) if !s.trim().is_empty() => s.trim().to_string(),
+                Value::Number(n) => n.to_string(),
+                _ => anyhow::bail!("{what} is required: an entity name or index (see list_entities)"),
+            };
             self.viewer
                 .read(cx)
-                .find_entity(key)
-                .with_context(|| format!("no entity '{key}' in the scene"))
+                .find_entity(&key)
+                .with_context(|| format!("no entity '{key}' in the scene (see list_entities)"))
         };
         let (receptor, ligand) = (find(&args["receptor"], "receptor")?, find(&args["ligand"], "ligand")?);
+        // A word the tool does not know is an error, not a silent fallback.
+        let engine = match args["engine"].as_str() {
+            None => None,
+            Some("vina") => Some(Engine::Vina),
+            Some("autodock4") => Some(Engine::AutoDock4),
+            Some(other) => anyhow::bail!("engine must be vina or autodock4, not '{other}'"),
+        };
+        if let Some(w) = args["warhead"].as_str() {
+            anyhow::ensure!(
+                Warhead::ALL.into_iter().any(|x| x.key() == w),
+                "unknown warhead '{w}' (acrylamide, chloroacetamide, vinylsulfonamide, sulfonylfluoride, aldehyde)"
+            );
+        }
+        for (key, max) in [("exhaustiveness", 512u64), ("num_modes", 100)] {
+            if let Some(v) = args.get(key).filter(|v| !v.is_null()) {
+                let n = v.as_u64().with_context(|| format!("{key} must be a whole number"))?;
+                anyhow::ensure!((1..=max).contains(&n), "{key} must be between 1 and {max}, not {n}");
+            }
+        }
         let saved = &self.config.job_defaults;
         let covalent = args["covalent_residue"].as_str().map(|residue| Covalent {
             residue: residue.to_string(),
@@ -262,11 +308,7 @@ impl Workspace {
                 .unwrap_or(saved.ad_warhead),
         });
         let settings = Settings {
-            engine: match args["engine"].as_str() {
-                Some("autodock4") => Engine::AutoDock4,
-                Some("vina") => Engine::Vina,
-                _ => saved.ad_engine,
-            },
+            engine: engine.unwrap_or(saved.ad_engine),
             exhaustiveness: args["exhaustiveness"].as_u64().map(|n| n as u32).unwrap_or(saved.ad_exhaustiveness),
             num_modes: args["num_modes"].as_u64().map(|n| n as u32).unwrap_or(saved.ad_modes),
             covalent,
