@@ -287,6 +287,51 @@ drawing keeps its stereochemistry.*
 
 ---
 
+## Building molecules in the pocket
+
+The **Build** tab grows a bound ligand where it sits. Pick a hydrogen in the 3D view, choose
+from 43 bundled fragments (or your own `.tsv` folder), and RDKit bonds it on in the AutoDock
+image. Everything is reachable by right-clicking an atom as well as from the panel: a hydrogen
+offers *Grow a fragment from this hydrogen*, and any atom lists the bonds at it that turn, by
+the name of the atom at the far end — one click instead of two, with the atom you pointed at
+held still. Turn any bond by hand with `T` too: the mouse turns it, the wheel steps 5°, Shift snaps,
+`F` turns the other side, and a badge reports the clashes, H-bonds and contacts live, naming
+the residue the ligand is pressing into. Then score it with Vina, on demand only — **Settle
+and score** (`--local_only`) or **Score as it is** (`--score_only`). Every edit becomes a
+project version linked to its parent, so the tab shows the path the design took with each
+step's score and the change from the step before, and any earlier version can be reopened.
+
+The attachment keeps the pose, which is the whole point: the fragment is shaped on its own,
+placed rigidly along the direction the hydrogen already pointed in, turned about the new bond
+to the angle that fits the pocket best, and then relaxed with **every inherited atom held
+fixed**. Constrained embedding was rejected for this: it re-embeds the whole molecule and only
+*restrains* the existing atoms, so a docked ligand drifts out of the pose it was docked into.
+
+Turning a bond stays interactive against a whole protein because the branch moves rigidly about
+a fixed axis, so everything it can ever reach lies inside one sphere about the pivot. Filtering
+the scene with that sphere once, at the start, is exact for the whole drag rather than a guess
+at a safe margin — and there is a test that samples the full turn and proves nothing excluded
+is ever reachable.
+
+Not covered: no 2D drawing canvas; no stereochemistry control at the new bond; attachment only
+at hydrogens, so no ring fusion or scaffold replacement; no R-group enumeration or automatic
+growing; no conformer search over all torsions at once; the protein is rigid throughout and is
+not in RDKit's force field; protonation is not recomputed after an attach; macrocycles are
+treated as rigid; a minimised pose is scored but its coordinates are not offered back as a
+version; and a ligand with no hydrogens or with bond orders guessed from distances (anything
+taken straight from a PDB) must be rebuilt from SMILES first — the tab says so and offers the
+button.
+
+*Verified in the container on 1HSG: indinavir rebuilt with hydrogens in the crystal pocket,
+then grown at five positions. All 91 inherited atoms moved **0.000000 Å**; the new C–C bond came
+out at 1.525 Å. The pocket scan is real — with a wall placed where the fragment had gone, it
+turned from 110° to 195° to avoid it. Fragment size orders the outcome as a tight pocket should:
+fluorine and hydroxyl always clear the protein (2.2–3.3 Å), methyl is marginal (0.04–0.35 Å
+overlap), phenyl clashes everywhere, which is correct for an optimised drug that already fills
+its site. Ring and torsion counts for indinavir (28 ring bonds, 12 rotatable) match PubChem.*
+
+---
+
 ## Protein–protein docking with Rosetta
 
 `Dock proteins…` (Jobs tab) is one guided dialog over three engines. What it does, and what was

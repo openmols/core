@@ -475,7 +475,7 @@ impl Workspace {
 
     /// The list of mouse and keyboard controls, behind the `?` button.
     pub(crate) fn render_help(&self, cx: &mut Context<Self>) -> gpui::Div {
-        const GROUPS: [(&str, &[(&str, &str)]); 3] = [
+        const GROUPS: [(&str, &[(&str, &str)]); 4] = [
             (
                 "Mouse",
                 &[
@@ -496,6 +496,18 @@ impl Workspace {
                     ("Click or Enter", "confirm"),
                     ("Esc or right-click", "cancel"),
                     ("Ctrl+Z / Ctrl+Shift+Z", "undo / redo"),
+                ],
+            ),
+            (
+                "Build on a ligand",
+                &[
+                    ("Right-click an atom", "grow from it, or turn a bond at it"),
+                    ("B", "pick the hydrogen to grow a fragment from"),
+                    ("T", "turn a bond: click its two atoms"),
+                    ("Mouse / wheel", "turn it · wheel steps 5° · Shift snaps"),
+                    ("F", "turn the other side of the bond instead"),
+                    ("Click or Enter", "keep the angle"),
+                    ("Esc", "put it back"),
                 ],
             ),
             (

@@ -18,6 +18,11 @@ pub struct Config {
     /// downloads it; the Docker image is built from this folder.
     #[serde(default)]
     pub frodock_dir: Option<PathBuf>,
+    /// A folder of your own fragment tables (`*.tsv`), merged after the
+    /// bundled set in the Build tab. One fragment per line:
+    /// `name`, SMILES with one `[*]`, class, note.
+    #[serde(default)]
+    pub fragments_dir: Option<PathBuf>,
     /// Last-used job parameters (what the job dialogs open with, and what the
     /// assistant's tools fall back to).
     pub job_defaults: JobDefaults,
@@ -40,16 +45,18 @@ pub enum LeftTab {
     Jobs,
     Results,
     Measure,
+    Build,
     Views,
 }
 
 impl LeftTab {
-    pub const ALL: [LeftTab; 6] = [
+    pub const ALL: [LeftTab; 7] = [
         LeftTab::Project,
         LeftTab::Scene,
         LeftTab::Jobs,
         LeftTab::Results,
         LeftTab::Measure,
+        LeftTab::Build,
         LeftTab::Views,
     ];
 
@@ -60,6 +67,7 @@ impl LeftTab {
             LeftTab::Jobs => "Jobs",
             LeftTab::Results => "Results",
             LeftTab::Measure => "Measure",
+            LeftTab::Build => "Build",
             LeftTab::Views => "Views",
         }
     }
@@ -115,6 +123,7 @@ impl Default for Config {
             providers: Provider::defaults(),
             active_provider: 0,
             frodock_dir: None,
+            fragments_dir: None,
             job_defaults: JobDefaults::default(),
             left_tab: LeftTab::Project,
             accepted_licences: Vec::new(),

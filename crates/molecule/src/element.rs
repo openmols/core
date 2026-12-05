@@ -66,6 +66,9 @@ impl Element {
     pub const UNKNOWN: Element = Element(0);
     pub const H: Element = Element(1);
     pub const C: Element = Element(6);
+    pub const N: Element = Element(7);
+    pub const O: Element = Element(8);
+    pub const S: Element = Element(16);
 
     /// Case-insensitive lookup (`"CL"`, `"Cl"` and `"cl"` all work).
     pub fn from_symbol(symbol: &str) -> Element {

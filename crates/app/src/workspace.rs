@@ -39,6 +39,10 @@ pub struct Workspace {
     new_project_name: Entity<InputState>,
     /// Editable pocket filter rules, one per line.
     pub(crate) pocket_filter: Entity<InputState>,
+    /// The hydrogen a fragment will replace: `(entity, atom)`.
+    pub(crate) build_hydrogen: Option<(usize, usize)>,
+    /// Search box for the fragment library.
+    pub(crate) fragment_search: Entity<InputState>,
     /// Filter text waiting to be shown in that editor. Setting an input
     /// needs a Window, which only the render pass has.
     pub(crate) pending_filter_text: Option<String>,
@@ -178,6 +182,7 @@ impl Workspace {
         let weak = cx.entity().downgrade();
         let chat = cx.new(|cx| ChatPanel::new(weak, window, cx));
         let new_project_name = cx.new(|cx| InputState::new(window, cx).placeholder("New project name"));
+        let fragment_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search fragments"));
         let pocket_filter = cx.new(|cx| {
             InputState::new(window, cx)
                 .multi_line(true)
@@ -187,6 +192,8 @@ hydropathy <= 0
 overlap 0.6")
         });
         let subscriptions = vec![
+            // Typing in the fragment search redraws the Build tab.
+            cx.subscribe(&fragment_search, |_, _, _: &InputEvent, cx| cx.notify()),
             cx.subscribe(&viewer, |this, _, event: &ViewerEvent, cx| {
                 match event {
                     ViewerEvent::Picked(pick) => {
@@ -196,6 +203,8 @@ overlap 0.6")
                     ViewerEvent::StepResult(by) => this.step_result(*by, cx),
                     ViewerEvent::ToggleHelp => this.help_open = !this.help_open,
                     ViewerEvent::SceneChanged => {}
+                    ViewerEvent::BuildPicked(entity, atom) => this.build_picked(*entity, *atom, cx),
+                    ViewerEvent::StructureEdited(entity) => this.structure_edited(*entity, cx),
                 }
                 cx.notify();
             }),
@@ -212,6 +221,8 @@ overlap 0.6")
             config: Config::load(),
             new_project_name,
             pocket_filter,
+            build_hydrogen: None,
+            fragment_search,
             pending_filter_text: None,
             left_open: true,
             right_open: true,
@@ -1192,6 +1203,11 @@ overlap 0.6")
         if tab == LeftTab::Measure {
             let measure = self.render_measure_tab(cx);
             panel = panel.child(measure);
+        }
+
+        if tab == LeftTab::Build {
+            let build = self.render_build_tab(cx);
+            panel = panel.child(build);
         }
 
         if tab == LeftTab::Jobs {

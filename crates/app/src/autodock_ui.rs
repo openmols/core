@@ -317,3 +317,123 @@ impl Workspace {
         self.start_autodock(receptor, ligand, settings, cx)
     }
 }
+
+impl Workspace {
+    /// Score a ligand exactly where it sits, optionally settling it into the
+    /// nearest minimum of the receptor's field first.
+    ///
+    /// The box is the ligand's own extent rather than the docking box, because
+    /// nothing is being searched: that removes the whole "the box is not on
+    /// the receptor" class of error from a run whose answer does not depend on
+    /// the box at all.
+    pub(crate) fn start_autodock_run(
+        &mut self,
+        receptor: usize,
+        ligand: usize,
+        run: autodock::Run,
+        structure: project::Id,
+        cx: &mut Context<Self>,
+    ) -> Result<oneshot::Receiver<Result<String>>> {
+        anyhow::ensure!(receptor != ligand, "pick two different structures");
+        let project = self.project.as_ref().context("open or create a project first")?;
+        let export = |index: usize, keep: &dyn Fn(AtomKind) -> bool| -> Result<(String, String)> {
+            let viewer = self.viewer.read(cx);
+            let e = viewer.entities().get(index).context("no such entity")?;
+            let want = |i: usize| keep(e.structure.kind(i));
+            anyhow::ensure!((0..e.structure.atoms.len()).any(want), "{} has nothing to export", e.name);
+            Ok((e.name.clone(), molecule::write_pdb(&e.structure, e.transform, want)))
+        };
+        let (receptor_name, receptor_pdb) = export(receptor, &|k| k == AtomKind::Polymer)?;
+        let (ligand_name, ligand_pdb) = export(ligand, &|k| k != AtomKind::Water)?;
+
+        // The ligand's own box, with room for the atoms Vina moves.
+        let (center, size) = {
+            let viewer = self.viewer.read(cx);
+            let e = &viewer.entities()[ligand];
+            let points: Vec<glam::Vec3> =
+                e.structure.atoms.iter().map(|a| e.transform.transform_point3(a.position)).collect();
+            let first = *points.first().context("the ligand has no atoms")?;
+            let (lo, hi) = points.iter().fold((first, first), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+            let c = (lo + hi) * 0.5;
+            let s = (hi - lo) + glam::Vec3::splat(8.0);
+            ([c.x, c.y, c.z], [s.x.max(8.0), s.y.max(8.0), s.z.max(8.0)])
+        };
+
+        let settings = Settings { engine: Engine::Vina, center, size, run, ..Default::default() };
+        let command = autodock::command(&settings)?;
+        let job = project.create_job(
+            "autodock",
+            &json!({
+                "entity": format!("{ligand_name} in {receptor_name}"),
+                "receptor": receptor_name,
+                "ligand": ligand_name,
+                "engine": run.label(),
+                "settings": settings,
+            }),
+        )?;
+        let dir = project.job_path(&job);
+        std::fs::write(dir.join(autodock::RECEPTOR), receptor_pdb)?;
+        std::fs::write(dir.join(autodock::LIGAND), ligand_pdb)?;
+        std::fs::write(dir.join(autodock::COVALENT_PREP_FILE), autodock::COVALENT_PREP)?;
+        let spec = jobs::RunSpec {
+            limits: Default::default(),
+            image: jobs::AUTODOCK,
+            project_root: project.root().to_path_buf(),
+            job_dir: job.dir(),
+            command,
+            name: format!("openmols-job-{}-{}", job.id, std::process::id()),
+        };
+        let job_id = job.id;
+        self.status = Some(match run {
+            autodock::Run::Minimise => format!("Settling {ligand_name} in {receptor_name} and scoring…"),
+            _ => format!("Scoring {ligand_name} in {receptor_name}…"),
+        });
+        let finish: Finish = Box::new(move |ws, cx| ws.finish_autodock_run(job_id, run, structure, cx));
+        Ok(self.run_job(job.id, spec, finish, cx))
+    }
+
+    fn finish_autodock_run(
+        &mut self,
+        job: project::Id,
+        run: autodock::Run,
+        structure: project::Id,
+        cx: &mut Context<Self>,
+    ) -> Result<(String, Value)> {
+        let project = self.project.as_ref().context("project closed")?;
+        let dir = project.job_path(&project.job(job)?.context("job record missing")?);
+        let affinity = match run {
+            autodock::Run::Minimise => {
+                let text = std::fs::read_to_string(dir.join(autodock::MINIMISED_OUT))
+                    .context("Vina wrote no minimised pose (see the job log)")?;
+                let poses = autodock::parse_vina(&text, true)?;
+                poses
+                    .poses
+                    .first()
+                    .and_then(|p| p.energy)
+                    .context("the minimised pose carries no score")?
+            }
+            _ => {
+                let text = std::fs::read_to_string(dir.join(autodock::SCORE_OUT))
+                    .context("Vina printed nothing (see the job log)")?;
+                autodock::parse_score(&text)?.affinity
+            }
+        };
+        let key = match run {
+            autodock::Run::Minimise => "minimise",
+            _ => "score",
+        };
+        // Only a version made by an edit has somewhere to keep the number.
+        let recorded = project.set_edit_score(structure, Some(affinity), key, Some(job)).is_ok();
+        let how = match run {
+            autodock::Run::Minimise => "after settling in the pocket",
+            _ => "for the pose exactly as built",
+        };
+        let summary = format!(
+            "Vina score {affinity:.2} kcal/mol {how}{}",
+            if recorded { "" } else { " (not kept: this molecule is not a version of another)" }
+        );
+        self.status = Some(summary.clone());
+        cx.notify();
+        Ok((summary, json!({ "affinity": affinity, "run": key })))
+    }
+}

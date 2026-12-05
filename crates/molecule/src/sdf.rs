@@ -101,6 +101,114 @@ pub fn records(text: &str) -> Vec<String> {
     out
 }
 
+/// Replace the coordinates of one MOL/SDF record, leaving every other field
+/// exactly as it was written.
+///
+/// This is how an edited conformation is saved. Rebuilding the file from a
+/// [`Structure`] would quietly drop what [`parse`] does not read — formal
+/// charges, stereo flags, isotopes and the property block — so the text is
+/// kept and only the numbers are replaced. Atom `i` of the record is atom `i`
+/// of the structure, in file order, so `positions` lines up with
+/// `structure.atoms`.
+///
+/// V3000 records whose atom lines are split with a trailing `-` are refused
+/// rather than guessed at.
+pub fn rewrite_coordinates(record: &str, positions: &[Vec3]) -> Result<String> {
+    let lines: Vec<&str> = record.lines().collect();
+    if lines.len() < 4 {
+        bail!("MOL/SDF record is too short to hold coordinates");
+    }
+    let ends_with_newline = record.ends_with('\n');
+    let mut out: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
+
+    if lines[3].contains("V3000") {
+        rewrite_v3000(&mut out, positions)?;
+    } else {
+        rewrite_v2000(&mut out, lines[3], positions)?;
+    }
+
+    let mut text = out.join("\n");
+    if ends_with_newline {
+        text.push('\n');
+    }
+    Ok(text)
+}
+
+/// A V2000 coordinate, right-aligned in its ten-column field.
+fn coordinate(value: f32) -> String {
+    format!("{value:>10.4}")
+}
+
+fn rewrite_v2000(lines: &mut [String], counts: &str, positions: &[Vec3]) -> Result<()> {
+    let n_atoms: usize = counts
+        .get(0..3)
+        .map(str::trim)
+        .and_then(|s| s.parse().ok())
+        .context("invalid atom count in counts line")?;
+    if n_atoms != positions.len() {
+        bail!("the record holds {n_atoms} atoms but {} positions were given", positions.len());
+    }
+    if lines.len() < 4 + n_atoms {
+        bail!("MOL/SDF record ends before its {n_atoms} atom lines");
+    }
+    for (i, p) in positions.iter().enumerate() {
+        let line = &lines[4 + i];
+        // Columns 31 onwards hold the symbol and the atom's other fields.
+        let rest = match line.char_indices().nth(30) {
+            Some((byte, _)) => line[byte..].to_string(),
+            None => {
+                // A short line: keep whatever symbol it has.
+                let symbol = line.split_whitespace().nth(3).unwrap_or("X");
+                format!(" {symbol}")
+            }
+        };
+        lines[4 + i] = format!("{}{}{}{}", coordinate(p.x), coordinate(p.y), coordinate(p.z), rest);
+    }
+    Ok(())
+}
+
+fn rewrite_v3000(lines: &mut [String], positions: &[Vec3]) -> Result<()> {
+    let mut inside = false;
+    let mut written = 0usize;
+    for line in lines.iter_mut() {
+        let body = line.strip_prefix("M  V30 ").map(str::trim);
+        match body {
+            Some("BEGIN ATOM") => inside = true,
+            Some("END ATOM") => inside = false,
+            Some(atom) if inside => {
+                if atom.ends_with('-') {
+                    bail!("this V3000 record splits its atom lines, which is not handled; keep the file RDKit wrote");
+                }
+                let parts: Vec<&str> = atom.split_whitespace().collect();
+                if parts.len() < 5 {
+                    bail!("bad V3000 atom line: {atom}");
+                }
+                let p = positions
+                    .get(written)
+                    .with_context(|| format!("the record holds more than {} atoms", positions.len()))?;
+                let rest = parts[6..].join(" ");
+                *line = format!(
+                    "M  V30 {} {} {} {} {} {}{}{}",
+                    parts[0],
+                    parts[1],
+                    p.x,
+                    p.y,
+                    p.z,
+                    parts.get(5).copied().unwrap_or("0"),
+                    if rest.is_empty() { "" } else { " " },
+                    rest
+                );
+                written += 1;
+            }
+            _ => {}
+        }
+    }
+    if written != positions.len() {
+        bail!("the record holds {written} atoms but {} positions were given", positions.len());
+    }
+    Ok(())
+}
+
 /// Is this a flat drawing rather than a 3D shape?
 pub fn is_flat(structure: &Structure) -> bool {
     structure.atoms.len() > 3 && structure.atoms.iter().all(|a| a.position.z.abs() < 1e-3)
@@ -177,6 +285,93 @@ fn parse_v3000(name: String, lines: &[&str]) -> Result<Structure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Indinavir, the ligand of the bundled 1HSG example: 92 atoms with
+    /// explicit hydrogens, V2000 with a real bond block.
+    const MK1: &str = include_str!("../../../assets/MK1_ideal.sdf");
+
+    #[test]
+    fn rewriting_coordinates_keeps_everything_else() {
+        let before = parse(MK1).unwrap();
+        let moved: Vec<Vec3> = before.atoms.iter().map(|a| a.position + Vec3::new(1.5, -0.25, 0.125)).collect();
+        let text = rewrite_coordinates(MK1, &moved).unwrap();
+        let after = parse(&text).unwrap();
+
+        // The coordinates are the new ones, to the precision the format holds.
+        assert_eq!(after.atoms.len(), before.atoms.len());
+        for (a, want) in after.atoms.iter().zip(&moved) {
+            assert!(a.position.distance(*want) < 1e-3, "{:?} != {want:?}", a.position);
+        }
+        // Everything else survived: elements, bonds and their orders, name.
+        assert_eq!(after.name, before.name);
+        assert_eq!(after.bonds, before.bonds);
+        let elements: Vec<_> = after.atoms.iter().map(|a| a.element).collect();
+        let was: Vec<_> = before.atoms.iter().map(|a| a.element).collect();
+        assert_eq!(elements, was);
+        // Every line that is not an atom line is untouched, including the
+        // counts line, the bond block and the terminator.
+        let old_other: Vec<&str> = MK1.lines().enumerate().filter(|(i, _)| !(4..4 + 92).contains(i)).map(|(_, l)| l).collect();
+        let new_other: Vec<&str> = text.lines().enumerate().filter(|(i, _)| !(4..4 + 92).contains(i)).map(|(_, l)| l).collect();
+        assert_eq!(old_other, new_other);
+    }
+
+    #[test]
+    fn rewriting_with_the_same_coordinates_changes_nothing_that_matters() {
+        let s = parse(MK1).unwrap();
+        let same: Vec<Vec3> = s.atoms.iter().map(|a| a.position).collect();
+        let text = rewrite_coordinates(MK1, &same).unwrap();
+        let again = parse(&text).unwrap();
+        for (a, b) in again.atoms.iter().zip(&s.atoms) {
+            assert!(a.position.distance(b.position) < 1e-4);
+        }
+        // Atom lines keep the fixed-column layout: the symbol stays in place.
+        for line in text.lines().skip(4).take(92) {
+            assert_eq!(line.len(), MK1.lines().nth(4).unwrap().len(), "column layout kept: {line}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_number_of_positions_is_refused() {
+        let s = parse(MK1).unwrap();
+        let mut short: Vec<Vec3> = s.atoms.iter().map(|a| a.position).collect();
+        short.pop();
+        let e = rewrite_coordinates(MK1, &short).unwrap_err().to_string();
+        assert!(e.contains("92 atoms") && e.contains("91"), "{e}");
+        assert!(rewrite_coordinates("too
+short
+", &[]).unwrap_err().to_string().contains("too short"));
+    }
+
+    #[test]
+    fn v3000_coordinates_are_rewritten_too() {
+        let v3000 = "mol
+  test
+
+  0  0  0  0  0  0  0  0  0  0999 V3000
+M  V30 BEGIN CTAB
+M  V30 COUNTS 2 1 0 0 0
+M  V30 BEGIN ATOM
+M  V30 1 C 0.0 0.0 0.0 0
+M  V30 2 O 1.4 0.0 0.0 0
+M  V30 END ATOM
+M  V30 BEGIN BOND
+M  V30 1 1 1 2
+M  V30 END BOND
+M  V30 END CTAB
+M  END
+";
+        let moved = vec![Vec3::new(2.0, 3.0, 4.0), Vec3::new(5.0, 6.0, 7.0)];
+        let text = rewrite_coordinates(v3000, &moved).unwrap();
+        let after = parse(&text).unwrap();
+        assert_eq!(after.atoms.len(), 2);
+        assert!(after.atoms[0].position.distance(moved[0]) < 1e-4);
+        assert!(after.atoms[1].position.distance(moved[1]) < 1e-4);
+        assert_eq!(after.bonds.len(), 1);
+        assert!(text.contains("BEGIN BOND"), "the rest of the record survived");
+        // A split atom line is refused rather than mangled.
+        let split = v3000.replace("M  V30 1 C 0.0 0.0 0.0 0", "M  V30 1 C 0.0 0.0 -");
+        assert!(rewrite_coordinates(&split, &moved).unwrap_err().to_string().contains("splits its atom lines"));
+    }
 
     // Ethanol, hydrogens suppressed.
     const ETHANOL: &str = "ethanol

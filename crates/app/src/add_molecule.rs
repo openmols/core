@@ -114,7 +114,7 @@ impl Render for AddMolecule {
 }
 
 /// A file-name-safe version of a molecule's name.
-fn slug(name: &str) -> String {
+pub(crate) fn slug(name: &str) -> String {
     let s: String = name
         .chars()
         .take(48)

@@ -459,7 +459,7 @@ impl SettingsView {
     }
 
     fn render_tools(&mut self, cx: &mut Context<Self>) -> gpui::Div {
-        let (docker, frodock, rosetta) = self
+        let (docker, frodock, rosetta, fragments) = self
             .workspace
             .upgrade()
             .map(|ws| {
@@ -472,10 +472,11 @@ impl SettingsView {
                     (Some(Ok(v)), None) => format!("Docker {v} ✓"),
                     (Some(Err(e)), _) => format!("unavailable: {e}"),
                 };
-                (docker, ws.config.frodock_dir.clone(), ws.licence_accepted("rosetta"))
+                (docker, ws.config.frodock_dir.clone(), ws.licence_accepted("rosetta"), ws.config.fragments_dir.clone())
             })
             .unwrap_or_default();
         let workspace_licence = self.workspace.clone();
+        let workspace_fragments = self.workspace.clone();
         let workspace = self.workspace.clone();
         let workspace2 = self.workspace.clone();
         div()
@@ -526,6 +527,22 @@ impl SettingsView {
                     .small()
                     .on_click(move |_, _, cx| {
                         workspace.update(cx, |ws, cx| ws.pick_frodock_dir(cx)).ok();
+                    }),
+            )
+            .child(div().pt_2().child(Self::label(
+                "Fragment folder (optional: your own .tsv tables, merged after the bundled set in the Build tab)",
+            )))
+            .child(div().text_sm().child(match fragments {
+                Some(dir) => dir.display().to_string(),
+                None => "not set — using the bundled fragments only".to_string(),
+            }))
+            .child(
+                Button::new("settings-fragments")
+                    .tooltip("One fragment per line: name, SMILES with one [*], class, note")
+                    .label("Choose folder…")
+                    .small()
+                    .on_click(move |_, _, cx| {
+                        workspace_fragments.update(cx, |ws, cx| ws.pick_fragments_dir(cx)).ok();
                     }),
             )
     }

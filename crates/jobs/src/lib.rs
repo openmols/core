@@ -9,6 +9,7 @@
 //! Everything here is blocking; callers run it on a background thread.
 
 pub mod autodock;
+pub mod fragment;
 pub mod molbuild;
 pub mod rosetta;
 pub mod frodock;

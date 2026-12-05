@@ -25,6 +25,10 @@ use serde::{Deserialize, Serialize};
 pub const RECEPTOR: &str = "receptor.pdb";
 pub const LIGAND: &str = "ligand.pdb";
 pub const VINA_OUT: &str = "out.pdbqt";
+/// What Vina printed during a scoring run, so the affinity can be read back.
+pub const SCORE_OUT: &str = "score.txt";
+/// The pose a local minimisation settles on.
+pub const MINIMISED_OUT: &str = "minimised.pdbqt";
 pub const AD4_OUT: &str = "lig.dlg";
 pub const COVALENT_PREP_FILE: &str = "covalent_prep.py";
 pub const COVALENT_PREP: &str = include_str!("covalent_prep.py");
@@ -43,6 +47,35 @@ impl Engine {
             Engine::Vina => "AutoDock Vina",
             Engine::AutoDock4 => "AutoDock4",
         }
+    }
+}
+
+/// What a Vina run is being asked to do.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Run {
+    /// Search the box for poses: what the docking dialog asks for.
+    #[default]
+    Dock,
+    /// Score the pose exactly as it stands (`--score_only`), moving nothing.
+    Score,
+    /// Settle the ligand into the nearest minimum of the receptor's field and
+    /// score that (`--local_only`). No search, so it keeps its binding mode.
+    Minimise,
+}
+
+impl Run {
+    pub fn label(self) -> &'static str {
+        match self {
+            Run::Dock => "dock",
+            Run::Score => "score the pose as it is",
+            Run::Minimise => "settle in the pocket and score",
+        }
+    }
+
+    /// Does this run move the ligand, and so hand back new coordinates?
+    pub fn moves_the_ligand(self) -> bool {
+        matches!(self, Run::Dock | Run::Minimise)
     }
 }
 
@@ -171,6 +204,11 @@ pub struct Settings {
     /// AutoDock4: energy evaluations per run.
     pub ad4_evals: u64,
     pub covalent: Option<Covalent>,
+    /// Search, score the pose as it is, or minimise it locally first.
+    /// Defaults to searching, so job records written before scoring existed
+    /// still read back.
+    #[serde(default)]
+    pub run: Run,
 }
 
 impl Default for Settings {
@@ -183,6 +221,7 @@ impl Default for Settings {
             num_modes: 9,
             ad4_evals: 2_500_000,
             covalent: None,
+            run: Run::Dock,
         }
     }
 }
@@ -266,13 +305,29 @@ pub fn command(s: &Settings) -> Result<String> {
     match s.engine {
         Engine::Vina => {
             let flex = flex_arg.map(|f| format!(" --flex {f}")).unwrap_or_default();
-            steps.push(format!(
-                "vina --receptor rec.pdbqt --ligand {ligand_arg}{flex} --config rec.box.txt \
-                 --exhaustiveness {} --num_modes {} --out {VINA_OUT} || fail 'Vina'",
-                s.exhaustiveness.max(1),
-                s.num_modes.max(1)
-            ));
-            steps.push(format!("need {VINA_OUT} 'Vina result'"));
+            let vina = format!("vina --receptor rec.pdbqt --ligand {ligand_arg}{flex}");
+            match s.run {
+                Run::Dock => {
+                    steps.push(format!(
+                        "{vina} --config rec.box.txt --exhaustiveness {} --num_modes {} --out {VINA_OUT} || fail 'Vina'",
+                        s.exhaustiveness.max(1),
+                        s.num_modes.max(1)
+                    ));
+                    steps.push(format!("need {VINA_OUT} 'Vina result'"));
+                }
+                // Scoring one pose needs no box: Vina is not searching, so a
+                // box that happened to miss the ligand cannot spoil the number.
+                Run::Score => {
+                    steps.push(format!("{vina} --score_only > {SCORE_OUT} 2>&1 || fail 'Vina scoring'"));
+                    steps.push(format!("need {SCORE_OUT} 'Vina score'"));
+                }
+                Run::Minimise => {
+                    steps.push(format!(
+                        "{vina} --config rec.box.txt --local_only --out {MINIMISED_OUT} > {SCORE_OUT} 2>&1 || fail 'Vina minimisation'"
+                    ));
+                    steps.push(format!("need {MINIMISED_OUT} 'minimised pose'"));
+                }
+            }
         }
         Engine::AutoDock4 => {
             steps.push("autogrid4 -p rec.gpf -l rec.glg || fail 'AutoGrid'".into());
@@ -477,6 +532,43 @@ fn dlg_value(lines: &[&str], label: &str) -> Option<f32> {
         .and_then(|v| v.parse::<f32>().ok())
 }
 
+/// What Vina reports for a single pose.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Score {
+    /// kcal/mol. More negative binds more tightly.
+    pub affinity: f32,
+    /// The ligand's own strain, where Vina separates it out.
+    pub internal: Option<f32>,
+    /// The terms the total breaks into, in the order printed.
+    pub terms: Vec<(String, f32)>,
+}
+
+/// Read the affinity out of what `vina --score_only` printed.
+///
+/// Vina 1.1 prints `Affinity: -11.396 (kcal/mol)`, 1.2 prints
+/// `Estimated Free Energy of Binding : -11.396 (kcal/mol)`; both are accepted,
+/// newest wording first, and the breakdown that follows is kept as printed.
+pub fn parse_score(text: &str) -> Result<Score> {
+    let lines: Vec<&str> = text.lines().collect();
+    let affinity = ["Estimated Free Energy of Binding", "Affinity:"]
+        .iter()
+        .find_map(|label| dlg_value(&lines, label))
+        .with_context(|| format!("Vina printed no affinity. It said: {}", text.trim()))?;
+    let internal = dlg_value(&lines, "Final Total Internal Energy");
+    let mut terms = Vec::new();
+    for line in &lines {
+        // "(1) Final Intermolecular Energy  : -13.249", "    gauss 1     : 59.6"
+        let Some((name, rest)) = line.split_once(':') else { continue };
+        let name = name.trim().trim_start_matches(|c: char| c == '(' || c == ')' || c.is_ascii_digit()).trim();
+        let Some(value) = rest.split_whitespace().next().and_then(|v| v.parse::<f32>().ok()) else { continue };
+        if name.is_empty() || name.len() > 60 {
+            continue;
+        }
+        terms.push((name.to_string(), value));
+    }
+    Ok(Score { affinity, internal, terms })
+}
+
 /// Poses from an AutoDock4 `.dlg`, best first.
 ///
 /// Normally ranked by the estimated free energy of binding. For covalent runs
@@ -585,6 +677,49 @@ mod tests {
         assert!(ad4.contains(" -g ") || ad4.contains(" -g\n") || ad4.contains("-g ||"));
         assert!(ad4.contains("autogrid4") && ad4.contains("autodock4 -p lig.dpf"));
         assert!(ad4.contains("about 1.000 2.000 3.000"));
+    }
+
+    /// Searching, scoring and minimising share the whole preparation pipeline
+    /// and differ only in the last Vina line.
+    #[test]
+    fn scoring_and_minimising_reuse_the_preparation() {
+        let dock = command(&Settings::default()).unwrap();
+        assert!(dock.contains("--exhaustiveness 8") && dock.contains("--out out.pdbqt"));
+        assert!(!dock.contains("--score_only") && !dock.contains("--local_only"));
+
+        let score = command(&Settings { run: Run::Score, ..Default::default() }).unwrap();
+        assert!(score.contains("vina --receptor rec.pdbqt --ligand ligand.pdbqt --score_only > score.txt"));
+        // Nothing is searched, so none of the search settings appear, and the
+        // box cannot spoil the number by having missed the ligand.
+        for absent in ["--exhaustiveness", "--num_modes", "--out ", "--config"] {
+            assert!(!score.contains(absent), "scoring should not pass {absent}");
+        }
+
+        let settle = command(&Settings { run: Run::Minimise, ..Default::default() }).unwrap();
+        assert!(settle.contains("--local_only --out minimised.pdbqt > score.txt"));
+        assert!(settle.contains("--config rec.box.txt"), "a local minimisation still needs the box");
+        assert!(!settle.contains("--exhaustiveness"));
+
+        // All three prepare the receptor and the ligand the same way.
+        for c in [&dock, &score, &settle] {
+            assert!(c.contains("mk_prepare_receptor.py") && c.contains("mk_prepare_ligand.py"));
+            assert!(c.contains("obabel") && c.contains("-p 7.4"));
+        }
+        // AutoDock4 does not score in place; asking for it must not silently
+        // produce a Vina command.
+        let ad4 = command(&Settings { engine: Engine::AutoDock4, run: Run::Score, ..Default::default() }).unwrap();
+        assert!(ad4.contains("autogrid4") && !ad4.contains("--score_only"));
+    }
+
+    /// Settings stored before scoring existed must still read back.
+    #[test]
+    fn an_older_job_record_still_loads() {
+        let old = r#"{"engine":"vina","center":[1.0,2.0,3.0],"size":[22.0,22.0,22.0],
+            "exhaustiveness":8,"num_modes":9,"ad4_evals":2500000,"covalent":null}"#;
+        let s: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(s.run, Run::Dock);
+        assert!(Run::Dock.moves_the_ligand() && Run::Minimise.moves_the_ligand());
+        assert!(!Run::Score.moves_the_ligand());
     }
 
     #[test]

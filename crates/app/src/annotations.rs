@@ -59,6 +59,23 @@ pub enum Annotation {
     Sphere { center: [f32; 3], radius: f32, label: String },
 }
 
+impl Annotation {
+    /// Does this annotation name that object, and so hold atom indices into
+    /// it? Used to drop annotations whose atoms no longer exist after the
+    /// molecule has been edited.
+    pub fn mentions(&self, entity: &str) -> bool {
+        let is = |r: &AtomRef| r.entity == entity;
+        match self {
+            Annotation::Distance { a, b } => is(a) || is(b),
+            Annotation::Angle { a, b, c } => is(a) || is(b) || is(c),
+            Annotation::Dihedral { a, b, c, d } => is(a) || is(b) || is(c) || is(d),
+            Annotation::Contacts { a, b, .. } => a == entity || b == entity,
+            // These hold world coordinates, not atoms.
+            Annotation::DockBox { .. } | Annotation::Sphere { .. } => false,
+        }
+    }
+}
+
 /// What a docking box is attached to.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BoxAnchor {

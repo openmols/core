@@ -35,6 +35,34 @@ pub struct StructureEntry {
     pub added_at: i64,
 }
 
+/// How one structure was made from another in the Build tab.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditEntry {
+    pub structure_id: Id,
+    /// The structure this was grown or re-shaped from. `None` once the parent
+    /// has been deleted, which turns this version into a root.
+    pub parent_id: Option<Id>,
+    /// `attach`, `twist` or `minimise`.
+    pub kind: String,
+    /// What the panel shows: the fragment, the bond, the angle.
+    pub detail: serde_json::Value,
+    /// kcal/mol, once a scoring job has run.
+    pub score: Option<f32>,
+    /// How `score` was obtained: `score` for the pose as it stands,
+    /// `minimise` after a local minimisation. The two are not comparable.
+    pub score_run: Option<String>,
+    pub score_job: Option<Id>,
+    pub created_at: i64,
+}
+
+/// A structure together with the edit that produced it, if any.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Version {
+    pub structure: StructureEntry,
+    /// `None` for a root: something fetched, built or imported outright.
+    pub edit: Option<EditEntry>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ViewEntry {
     pub id: Id,
@@ -167,6 +195,21 @@ impl Project {
                  id INTEGER PRIMARY KEY,
                  title TEXT NOT NULL,
                  body TEXT NOT NULL,
+                 created_at INTEGER NOT NULL);
+             -- How a structure was made from another one, when the user grew
+             -- or re-shaped it in the Build tab. A structure with no row here
+             -- is a root: something fetched, built or imported outright.
+             -- Opening an older project creates this table, so no migration
+             -- is needed; deleting a structure takes its row with it, and
+             -- deleting a parent leaves its children as roots.
+             CREATE TABLE IF NOT EXISTS edits(
+                 structure_id INTEGER PRIMARY KEY REFERENCES structures(id) ON DELETE CASCADE,
+                 parent_id INTEGER REFERENCES structures(id) ON DELETE SET NULL,
+                 kind TEXT NOT NULL,
+                 detail TEXT NOT NULL,
+                 score REAL,
+                 score_run TEXT,
+                 score_job INTEGER,
                  created_at INTEGER NOT NULL);",
         )?;
         let project = Self {
@@ -301,6 +344,109 @@ impl Project {
             }
         }
         Ok(())
+    }
+
+    // ----------------------------------------------------------- the design
+
+    /// Record that `structure` was made from `parent` by an edit.
+    ///
+    /// `kind` is `attach`, `twist` or `minimise`; `detail` holds what the
+    /// panel shows about it (the fragment, the bond, the angle).
+    pub fn record_edit(&self, structure: Id, parent: Option<Id>, kind: &str, detail: &serde_json::Value) -> Result<EditEntry> {
+        let created_at = now();
+        self.db.execute(
+            "INSERT OR REPLACE INTO edits(structure_id, parent_id, kind, detail, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![structure, parent, kind, detail.to_string(), created_at],
+        )?;
+        Ok(EditEntry {
+            structure_id: structure,
+            parent_id: parent,
+            kind: kind.to_string(),
+            detail: detail.clone(),
+            score: None,
+            score_run: None,
+            score_job: None,
+            created_at,
+        })
+    }
+
+    /// Attach a score to a version. `run` says how it was obtained (`score`
+    /// for the pose as it stands, `minimise` after a local minimisation), so
+    /// two numbers that are not comparable are never shown as if they were.
+    pub fn set_edit_score(&self, structure: Id, score: Option<f32>, run: &str, job: Option<Id>) -> Result<()> {
+        let changed = self.db.execute(
+            "UPDATE edits SET score = ?2, score_run = ?3, score_job = ?4 WHERE structure_id = ?1",
+            params![structure, score, run, job],
+        )?;
+        if changed == 0 {
+            bail!("structure {structure} is not a version made by an edit, so it has nothing to score against");
+        }
+        Ok(())
+    }
+
+    fn read_edit(row: &rusqlite::Row) -> rusqlite::Result<EditEntry> {
+        let detail: String = row.get(3)?;
+        Ok(EditEntry {
+            structure_id: row.get(0)?,
+            parent_id: row.get(1)?,
+            kind: row.get(2)?,
+            detail: serde_json::from_str(&detail).unwrap_or(serde_json::Value::Null),
+            score: row.get(4)?,
+            score_run: row.get(5)?,
+            score_job: row.get(6)?,
+            created_at: row.get(7)?,
+        })
+    }
+
+    const EDIT_COLUMNS: &'static str = "structure_id, parent_id, kind, detail, score, score_run, score_job, created_at";
+
+    /// How this structure was made, or `None` if it is a root.
+    pub fn edit(&self, structure: Id) -> Result<Option<EditEntry>> {
+        let sql = format!("SELECT {} FROM edits WHERE structure_id = ?1", Self::EDIT_COLUMNS);
+        Ok(self.db.query_row(&sql, [structure], Self::read_edit).optional()?)
+    }
+
+    /// One structure and how it was made.
+    fn version(&self, structure: Id) -> Result<Option<Version>> {
+        let Some(entry) = self.structure(structure)? else {
+            return Ok(None);
+        };
+        Ok(Some(Version { edit: self.edit(structure)?, structure: entry }))
+    }
+
+    /// The chain this version came down, the root first and `structure` last.
+    ///
+    /// A row whose parent has been deleted ends the chain there, and a cycle
+    /// (which the table should never hold) stops rather than looping.
+    pub fn lineage(&self, structure: Id) -> Result<Vec<Version>> {
+        let mut chain = Vec::new();
+        let mut seen = Vec::new();
+        let mut at = Some(structure);
+        while let Some(id) = at {
+            if seen.contains(&id) {
+                break;
+            }
+            seen.push(id);
+            let Some(version) = self.version(id)? else { break };
+            at = version.edit.as_ref().and_then(|e| e.parent_id);
+            chain.push(version);
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+
+    /// The versions made directly from this one, oldest first.
+    pub fn children(&self, structure: Id) -> Result<Vec<Version>> {
+        let sql = format!("SELECT {} FROM edits WHERE parent_id = ?1 ORDER BY created_at, structure_id", Self::EDIT_COLUMNS);
+        let mut stmt = self.db.prepare(&sql)?;
+        let edits: Vec<EditEntry> = stmt.query_map([structure], Self::read_edit)?.collect::<Result<_, _>>()?;
+        let mut out = Vec::new();
+        for edit in edits {
+            if let Some(entry) = self.structure(edit.structure_id)? {
+                out.push(Version { structure: entry, edit: Some(edit) });
+            }
+        }
+        Ok(out)
     }
 
     // --------------------------------------------------------------- views
@@ -564,5 +710,82 @@ mod tests {
         let j = p.job(job.id).unwrap().unwrap();
         assert_eq!(j.result.unwrap()["cavities"], 2);
         assert!(j.finished_at.is_some());
+    }
+
+    /// Growing a ligand records where each version came from.
+    #[test]
+    fn a_design_lineage() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Project::create(dir.path().join("design"), "design").unwrap();
+        let add = |name: &str| p.add_structure_bytes(&format!("{name}.sdf"), b"x", name, None).unwrap().id;
+
+        let root = add("ligand");
+        let methyl = add("ligand + methyl");
+        let phenyl = add("ligand + phenyl");
+        let twisted = add("ligand + methyl (twist)");
+
+        // A root has no edit row, and nothing to score.
+        assert_eq!(p.edit(root).unwrap(), None);
+        assert!(p.set_edit_score(root, Some(-7.0), "minimise", None).unwrap_err().to_string().contains("not a version"));
+
+        p.record_edit(methyl, Some(root), "attach", &json!({"fragment": "Methyl"})).unwrap();
+        p.record_edit(phenyl, Some(root), "attach", &json!({"fragment": "Phenyl"})).unwrap();
+        p.record_edit(twisted, Some(methyl), "twist", &json!({"bond": [3, 4], "to": 178.9})).unwrap();
+        p.set_edit_score(twisted, Some(-8.4), "minimise", Some(7)).unwrap();
+
+        // The chain reads root first.
+        let chain = p.lineage(twisted).unwrap();
+        assert_eq!(chain.iter().map(|v| v.structure.id).collect::<Vec<_>>(), [root, methyl, twisted]);
+        assert!(chain[0].edit.is_none(), "the root was not made by an edit");
+        assert_eq!(chain[1].edit.as_ref().unwrap().detail["fragment"], "Methyl");
+        let last = chain[2].edit.as_ref().unwrap();
+        assert_eq!((last.kind.as_str(), last.score, last.score_run.as_deref()), ("twist", Some(-8.4), Some("minimise")));
+        assert_eq!(p.lineage(root).unwrap().len(), 1);
+
+        // Both branches off the root are listed.
+        let kids = p.children(root).unwrap();
+        assert_eq!(kids.iter().map(|v| v.structure.id).collect::<Vec<_>>(), [methyl, phenyl]);
+        assert!(p.children(phenyl).unwrap().is_empty());
+
+        // Deleting a parent leaves its child as a root rather than losing it.
+        p.remove_structure(methyl).unwrap();
+        assert_eq!(p.edit(methyl).unwrap(), None, "the deleted structure's own row went with it");
+        let orphan = p.edit(twisted).unwrap().unwrap();
+        assert_eq!(orphan.parent_id, None);
+        assert_eq!(orphan.score, Some(-8.4), "its score survived");
+        assert_eq!(p.lineage(twisted).unwrap().len(), 1);
+    }
+
+    /// A project made before this feature existed gains the table when it is
+    /// opened, which is why there is no migration step.
+    #[test]
+    fn an_older_project_gains_the_edits_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("old");
+        let p = Project::create(&root, "old").unwrap();
+        let id = p.add_structure_bytes("a.sdf", b"x", "a", None).unwrap().id;
+        // Put the database back the way an older openmols left it.
+        p.db.execute_batch("DROP TABLE edits;").unwrap();
+        assert!(p.edit(id).is_err(), "the table really is gone");
+        drop(p);
+
+        let p = Project::open(&root).unwrap();
+        assert_eq!(p.edit(id).unwrap(), None);
+        let child = p.add_structure_bytes("b.sdf", b"y", "b", None).unwrap().id;
+        p.record_edit(child, Some(id), "attach", &json!({"fragment": "Methyl"})).unwrap();
+        assert_eq!(p.lineage(child).unwrap().len(), 2);
+    }
+
+    /// A cycle cannot be made through the API, but it must not hang if one is
+    /// ever written by hand.
+    #[test]
+    fn a_cycle_in_the_table_does_not_loop_for_ever() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Project::create(dir.path().join("loop"), "loop").unwrap();
+        let a = p.add_structure_bytes("a.sdf", b"x", "a", None).unwrap().id;
+        let b = p.add_structure_bytes("b.sdf", b"y", "b", None).unwrap().id;
+        p.record_edit(a, Some(b), "attach", &json!({})).unwrap();
+        p.record_edit(b, Some(a), "attach", &json!({})).unwrap();
+        assert_eq!(p.lineage(a).unwrap().len(), 2);
     }
 }

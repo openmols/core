@@ -1,0 +1,1 @@
+{"2am9":{"UniProt":{"P10275":{"name":"ANDR_HUMAN","mappings":[{"entity_id":1,"chain_id":"A","struct_asym_id":"A","unp_start":655,"unp_end":920,"start":{"author_residue_number":null,"author_insertion_code":"","residue_number":1},"end":{"author_residue_number":919,"author_insertion_code":"","residue_number":266},"identity":1.0,"coverage":0.289}],"identifier":"ANDR_HUMAN"}}}}

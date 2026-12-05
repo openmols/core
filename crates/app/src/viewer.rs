@@ -11,6 +11,7 @@
 
 use crate::annotations::{self, Annotation, AtomRef, BoxAnchor, MeasureMode};
 use crate::links::{self, Link};
+use crate::torsion::{self, Torsion};
 use std::hash::{Hash, Hasher};
 use glam::{Mat4, Quat, Vec3};
 use gpui::{
@@ -92,6 +93,17 @@ enum Edit {
         index: usize,
         /// Links of the objects that were following it.
         followers: Vec<(String, Link)>,
+    },
+    /// One entity's coordinates before and after a bond was turned.
+    ///
+    /// Edits that add or remove atoms are deliberately not here: those are
+    /// project versions, and the honest way back from one is to open its
+    /// parent, which cannot drift out of step with what is on disk the way an
+    /// undo stack holding stale atom indices would.
+    Twisted {
+        entity: String,
+        before: Vec<Vec3>,
+        after: Vec<Vec3>,
     },
 }
 
@@ -184,6 +196,10 @@ pub enum ViewerEvent {
     Picked(Option<(usize, usize)>),
     /// Entities were added, removed, renamed or re-posed.
     SceneChanged,
+    /// A hydrogen was clicked while building: `(entity, atom)`.
+    BuildPicked(usize, usize),
+    /// An entity's atoms changed: coordinates, or the molecule itself.
+    StructureEdited(usize),
 }
 
 impl EventEmitter<ViewerEvent> for Viewer {}
@@ -234,6 +250,10 @@ enum MenuAction {
     PlaceBox,
     ToggleVolume,
     ClearMeasurements,
+    /// Grow a fragment where this hydrogen is.
+    GrowHere,
+    /// Turn the bond from the clicked atom to this neighbour.
+    TurnBond(u32, u32),
 }
 
 /// The right-click menu, in viewport coordinates.
@@ -297,6 +317,35 @@ pub struct Viewer {
     /// Click-to-measure: what a click builds, and the atoms picked so far.
     measure: Option<MeasureMode>,
     pending: Vec<AtomRef>,
+    /// Building on a ligand: what the next click in the viewport means.
+    build: Option<BuildMode>,
+    /// A bond being turned by hand.
+    torsion: Option<Torsion>,
+}
+
+/// What the Build tab is waiting for a click on.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BuildMode {
+    /// Two bonded atoms: the bond between them is turned.
+    Twist,
+    /// A hydrogen: the next fragment is attached there.
+    Attach,
+}
+
+impl BuildMode {
+    fn atoms(self) -> usize {
+        match self {
+            BuildMode::Twist => 2,
+            BuildMode::Attach => 1,
+        }
+    }
+
+    pub fn prompt(self) -> &'static str {
+        match self {
+            BuildMode::Twist => "click the two atoms of the bond to turn",
+            BuildMode::Attach => "click the hydrogen to grow from",
+        }
+    }
 }
 
 impl Viewer {
@@ -332,6 +381,8 @@ impl Viewer {
             annotation_hidden: Vec::new(),
             measure: None,
             pending: Vec::new(),
+            build: None,
+            torsion: None,
         }
     }
 
@@ -402,6 +453,99 @@ impl Viewer {
             e.geometry_dirty = true;
         }
         self.dirty = true;
+    }
+
+    /// Change an entity's atom coordinates, marking everything that depends on
+    /// them.
+    ///
+    /// This is the only way coordinates should be written, because `mark`
+    /// alone leaves a Gaussian surface showing the old shape. `surface` says
+    /// whether to rebuild that surface: a drag passes `false` and sets it once
+    /// on commit, since rebuilding a surface per mouse move is the one thing
+    /// here that would actually cost frames.
+    ///
+    /// When the entity has frames, the new coordinates are written into the
+    /// active one as well, or the next `set_frame` would quietly undo the edit.
+    pub fn edit_structure<T>(
+        &mut self,
+        index: usize,
+        surface: bool,
+        f: impl FnOnce(&mut Structure) -> T,
+        cx: &mut Context<Self>,
+    ) -> Option<T> {
+        let e = self.entities.get_mut(index)?;
+        // A clone of this `Arc` held elsewhere (a running job, say) makes this
+        // a deep copy of the molecule rather than a write in place. That is
+        // worth avoiding on the drag path, but it is only ever a cost: the
+        // `MAX_ATOMS` guard bounds it, and it must never be an assertion,
+        // because a transient clone is perfectly normal.
+        let structure = Arc::make_mut(&mut e.structure);
+        let out = f(structure);
+        if !e.structure.frames.is_empty() {
+            let frame = e.frame.min(e.structure.frames.len() - 1);
+            let positions: Vec<Vec3> = e.structure.atoms.iter().map(|a| a.position).collect();
+            Arc::make_mut(&mut e.structure).frames[frame] = positions;
+        }
+        e.volume_dirty |= surface && e.volume.is_some();
+        self.mark(index);
+        cx.notify();
+        Some(out)
+    }
+
+    /// Replace an entity's molecule after an edit that changed its atoms,
+    /// keeping its representations, visibility and place in the scene.
+    ///
+    /// Atom indices do not survive this, so everything keyed by them is
+    /// cleared: the selection, the surface's per-atom arrays (whose length
+    /// must match the atom count), half-finished picks, annotations naming
+    /// this entity, the result being looked at, and both undo stacks — a
+    /// `Twisted` coordinate list would no longer be the right length.
+    pub fn replace_structure(
+        &mut self,
+        index: usize,
+        structure: Structure,
+        id: Option<Id>,
+        transform: Mat4,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(e) = self.entities.get_mut(index) else { return };
+        let name = e.name.clone();
+        e.structure = Arc::new(structure);
+        e.structure_id = id;
+        e.transform = transform;
+        e.selection = Vec::new();
+        e.frame = 0;
+        self.cancel_pose(cx);
+        self.torsion = None;
+        self.pending.clear();
+        self.annotations.retain(|a| !a.mentions(&name));
+        self.annotation_hidden.truncate(self.annotations.len());
+        self.marked = None;
+        self.history.clear();
+        self.undone.clear();
+        if self.entities[index].volume.is_some() {
+            let volume = self.default_volume(index);
+            let e = &mut self.entities[index];
+            e.volume = volume;
+            e.volume_dirty = true;
+        }
+        self.mark(index);
+        cx.emit(ViewerEvent::StructureEdited(index));
+        cx.emit(ViewerEvent::SceneChanged);
+        cx.notify();
+    }
+
+    /// Point an entity at a newly stored version of itself: the same atoms in
+    /// the scene, now kept in the project under their own id.
+    ///
+    /// The object keeps its name on purpose. It is still the same thing on
+    /// screen, and the Build tab's history is where the versions are named.
+    pub fn set_structure_version(&mut self, index: usize, id: Id, cx: &mut Context<Self>) {
+        if let Some(e) = self.entities.get_mut(index) {
+            e.structure_id = Some(id);
+            cx.emit(ViewerEvent::SceneChanged);
+            cx.notify();
+        }
     }
 
     fn unique_name(&self, base: &str) -> String {
@@ -595,7 +739,7 @@ impl Viewer {
         }
     }
 
-    fn set_entity_selection(&mut self, index: usize, atoms: Vec<usize>, cx: &mut Context<Self>) {
+    pub fn set_entity_selection(&mut self, index: usize, atoms: Vec<usize>, cx: &mut Context<Self>) {
         let focus = Component::new(Target::Selection, Representation::BallAndStick, Coloring::Element);
         let e = &mut self.entities[index];
         e.selection = atoms;
@@ -614,6 +758,12 @@ impl Viewer {
         let Some(e) = self.entities.get_mut(index) else { return };
         let frame = frame.min(e.structure.frame_count() - 1);
         if frame != e.frame {
+            // The snapshot a twist works from belongs to one frame, so
+            // stepping to another abandons it rather than mixing the two.
+            if self.torsion.as_ref().is_some_and(|t| t.entity == index) {
+                self.cancel_twist(cx);
+            }
+            let Some(e) = self.entities.get_mut(index) else { return };
             e.frame = frame;
             Arc::make_mut(&mut e.structure).set_frame(frame);
             self.mark(index);
@@ -833,9 +983,32 @@ impl Viewer {
         self.set_transform(index, t, cx);
     }
 
+    /// Put an object's coordinates back to a remembered set, by name.
+    /// A length mismatch is ignored: the molecule has been replaced since,
+    /// and `replace_structure` clears the history for exactly that reason.
+    fn set_coordinates(&mut self, entity: &str, positions: &[Vec3], cx: &mut Context<Self>) {
+        let Some(index) = self.entities.iter().position(|e| e.name == entity) else { return };
+        if self.entities[index].structure.atoms.len() != positions.len() {
+            return;
+        }
+        let positions = positions.to_vec();
+        self.edit_structure(
+            index,
+            true,
+            |s| {
+                for (atom, p) in s.atoms.iter_mut().zip(&positions) {
+                    atom.position = *p;
+                }
+            },
+            cx,
+        );
+        cx.emit(ViewerEvent::StructureEdited(index));
+    }
+
     /// Undo the last move or removal, whatever is selected now.
     pub fn undo(&mut self, cx: &mut Context<Self>) {
         self.cancel_pose(cx);
+        self.cancel_twist(cx);
         let Some(edit) = self.history.pop() else { return };
         let redo = match edit {
             Edit::Moved(changes) => {
@@ -849,6 +1022,10 @@ impl Viewer {
                 // Redo removes it again; remember where it is now.
                 Edit::Removed { entity: Box::new(self.entities[index].placeholder()), index, followers }
             }
+            Edit::Twisted { entity, before, after } => {
+                self.set_coordinates(&entity, &before, cx);
+                Edit::Twisted { entity, before, after }
+            }
         };
         self.undone.push(redo);
         cx.emit(ViewerEvent::SceneChanged);
@@ -857,6 +1034,7 @@ impl Viewer {
 
     pub fn redo(&mut self, cx: &mut Context<Self>) {
         self.cancel_pose(cx);
+        self.cancel_twist(cx);
         let Some(edit) = self.undone.pop() else { return };
         match edit {
             Edit::Moved(changes) => {
@@ -871,6 +1049,10 @@ impl Viewer {
                 {
                     self.history.push(again);
                 }
+            }
+            Edit::Twisted { entity, before, after } => {
+                self.set_coordinates(&entity, &after, cx);
+                self.history.push(Edit::Twisted { entity, before, after });
             }
         }
         cx.emit(ViewerEvent::SceneChanged);
@@ -1462,6 +1644,231 @@ impl Viewer {
         }
     }
 
+    // ------------------------------------------------------------- twisting
+
+    /// What a click in the viewport is for while building. Clears any
+    /// measurement in progress, since both read the same clicks.
+    pub fn set_build_mode(&mut self, mode: Option<BuildMode>, cx: &mut Context<Self>) {
+        self.cancel_twist(cx);
+        self.build = mode;
+        self.pending.clear();
+        if mode.is_some() {
+            self.measure = None;
+        }
+        cx.notify();
+    }
+
+    pub fn build_mode(&self) -> Option<BuildMode> {
+        self.build
+    }
+
+    /// Start turning the bond between two bonded atoms of one entity.
+    ///
+    /// Refuses, with something a chemist can act on, when the bond is not one
+    /// that turns.
+    pub fn start_twist(&mut self, index: usize, a: u32, b: u32, cx: &mut Context<Self>) -> Result<(), String> {
+        let e = self.entities.get(index).ok_or("that object is not in the scene")?;
+        let (s, name, transform) = (e.structure.clone(), e.name.clone(), e.transform);
+        if s.atoms.len() > torsion::MAX_ATOMS {
+            return Err(format!(
+                "{name} has {} atoms: turning a bond redraws the whole object each time the mouse moves, so split the ligand out first",
+                s.atoms.len()
+            ));
+        }
+        let rotatable = molecule::topology::rotatable_bonds(&s);
+        let found = rotatable.iter().find(|r| {
+            (r.fixed == a && r.moving == b) || (r.fixed == b && r.moving == a)
+        });
+        let bond = match found {
+            Some(r) => {
+                // Turn the side the user's second click was on, so the atom
+                // they pointed at is the one that swings.
+                let mut r = r.clone();
+                if r.fixed == b {
+                    let side = molecule::topology::moving_side(&s, b, a).unwrap_or_default();
+                    r = molecule::topology::Rotatable { fixed: b, moving: a, side, ..r };
+                }
+                r
+            }
+            None => {
+                let bonded = s.bonds.iter().any(|x| (x.a == a && x.b == b) || (x.a == b && x.b == a));
+                if !bonded {
+                    return Err(format!(
+                        "{} and {} are not bonded, so there is no bond between them to turn",
+                        s.describe_atom(a as usize),
+                        s.describe_atom(b as usize)
+                    ));
+                }
+                let ring = molecule::topology::ring_bonds(&s);
+                let in_ring = s
+                    .bonds
+                    .iter()
+                    .position(|x| (x.a == a && x.b == b) || (x.a == b && x.b == a))
+                    .is_some_and(|i| ring.get(i).copied().unwrap_or(false));
+                return Err(if in_ring {
+                    "that bond is in a ring, and a ring does not turn".to_string()
+                } else {
+                    "that bond does not turn: it is double, or one end carries nothing but hydrogens".to_string()
+                });
+            }
+        };
+
+        self.cancel_pose(cx);
+        self.drag = None;
+        self.pending.clear();
+        let start: Vec<Vec3> = s.atoms.iter().map(|x| x.position).collect();
+        let pivot = start[bond.fixed as usize];
+        let others = self
+            .entities
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != index)
+            .map(|(j, o)| (j, o.structure.as_ref(), o.transform, o.visible));
+        let (near, near_origin) = torsion::gather(others, &bond.side, &start, pivot, transform, torsion::REACH);
+        let start_angle = bond.angle(&start);
+        drop(s);
+        self.torsion = Some(Torsion {
+            entity: index,
+            bond,
+            start,
+            start_angle,
+            start_mouse: None,
+            mouse: None,
+            steps: 0,
+            snap: false,
+            near,
+            near_origin,
+            feedback: torsion::Feedback::default(),
+        });
+        self.update_twist(cx);
+        Ok(())
+    }
+
+    /// Recompute the twisted coordinates from the snapshot, never from the
+    /// last frame, so a long drag cannot accumulate error.
+    fn update_twist(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = &self.torsion else { return };
+        let (index, positions) = (t.entity, t.positions());
+        let transform = self.entities[index].transform;
+        let feedback = {
+            let t = self.torsion.as_ref().unwrap();
+            torsion::feedback(
+                &self.entities[index].structure,
+                &positions,
+                transform,
+                &t.bond.side,
+                &t.near,
+            )
+        };
+        // The surface is not rebuilt while dragging: it is set once on commit.
+        self.edit_structure(
+            index,
+            false,
+            |s| {
+                for (atom, p) in s.atoms.iter_mut().zip(&positions) {
+                    atom.position = *p;
+                }
+            },
+            cx,
+        );
+        if let Some(t) = &mut self.torsion {
+            t.feedback = feedback;
+        }
+        cx.notify();
+    }
+
+    /// Keep the new angle, and make it undoable.
+    fn confirm_twist(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = self.torsion.take() else { return };
+        let index = t.entity;
+        let after: Vec<Vec3> = self.entities[index].structure.atoms.iter().map(|a| a.position).collect();
+        if after != t.start {
+            let entity = self.entities[index].name.clone();
+            self.history.push(Edit::Twisted { entity, before: t.start, after });
+            self.undone.clear();
+        }
+        // Now that the drag is over, the surface can be rebuilt once.
+        self.edit_structure(index, true, |_| (), cx);
+        cx.emit(ViewerEvent::StructureEdited(index));
+        cx.emit(ViewerEvent::SceneChanged);
+        cx.notify();
+    }
+
+    fn cancel_twist(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = self.torsion.take() else { return };
+        let start = t.start;
+        self.edit_structure(
+            t.entity,
+            true,
+            |s| {
+                for (atom, p) in s.atoms.iter_mut().zip(&start) {
+                    atom.position = *p;
+                }
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Turn the other side of the bond instead, keeping the current angle.
+    fn flip_twist(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = &self.torsion else { return };
+        let (index, a, b) = (t.entity, t.bond.fixed, t.bond.moving);
+        let (steps, snap) = (t.steps, t.snap);
+        self.cancel_twist(cx);
+        if self.start_twist(index, b, a, cx).is_ok()
+            && let Some(t) = &mut self.torsion
+        {
+            t.steps = steps;
+            t.snap = snap;
+            self.update_twist(cx);
+        }
+    }
+
+    pub fn is_twisting(&self) -> bool {
+        self.torsion.is_some()
+    }
+
+    /// The angle and fit of the twist in progress, for the Build panel.
+    pub fn twist_state(&self) -> Option<(f32, &torsion::Feedback)> {
+        let t = self.torsion.as_ref()?;
+        Some((t.angle(), &t.feedback))
+    }
+
+    fn twist_badge(&self) -> Option<String> {
+        let t = self.torsion.as_ref()?;
+        let e = self.entities.get(t.entity)?;
+        let bond = format!(
+            "{}-{}",
+            e.structure.atoms[t.bond.fixed as usize].name,
+            e.structure.atoms[t.bond.moving as usize].name
+        );
+        Some(format!(
+            "TWIST {bond} · {:.1}° · {}{}{}",
+            t.angle(),
+            t.feedback.summary(),
+            match self.worst_contact(t) {
+                Some(what) => format!(" · worst {what}"),
+                None => String::new(),
+            },
+            if t.snap { " · snapping" } else { "" }
+        ))
+    }
+
+    /// The atoms of the worst overlap, named for a chemist: which atom of the
+    /// ligand, and which residue of the protein it is pressing into.
+    fn worst_contact(&self, t: &Torsion) -> Option<String> {
+        let (overlap, moving, site) = t.feedback.worst?;
+        let mine = self.entities.get(t.entity)?;
+        let (other, atom) = *t.near_origin.get(site)?;
+        let theirs = self.entities.get(other)?;
+        Some(format!(
+            "{} into {} by {overlap:.2} Å",
+            mine.structure.atoms.get(moving)?.name,
+            theirs.structure.describe_atom(atom),
+            ))
+    }
+
     pub fn is_posing(&self) -> bool {
         self.pose.is_some()
     }
@@ -1607,6 +2014,34 @@ impl Viewer {
             items.push(("Centre the view here".into(), MenuAction::CenterHere));
             items.push((format!("Docking box ({DEFAULT_BOX:.0} Å) around this atom"), MenuAction::BoxHere));
             items.push(("Toggle volume surface of this entity".into(), MenuAction::ToggleVolume));
+            // Building: offered only where it would actually work, so the menu
+            // does not advertise something that will be refused.
+            if let Some((entity, atom)) = hit
+                && let Some(e) = self.entities.get(entity)
+                && e.structure.atoms.len() <= torsion::MAX_ATOMS
+            {
+                let s = &e.structure;
+                if s.atoms[atom].element == molecule::Element::H {
+                    items.push(("Grow a fragment from this hydrogen".into(), MenuAction::GrowHere));
+                }
+                // Every bond at this atom that can be turned, named by the
+                // atom at the far end: one click instead of two.
+                for bond in molecule::topology::rotatable_bonds(s) {
+                    let far = if bond.fixed as usize == atom {
+                        Some(bond.moving)
+                    } else if bond.moving as usize == atom {
+                        Some(bond.fixed)
+                    } else {
+                        None
+                    };
+                    if let Some(far) = far {
+                        items.push((
+                            format!("Turn the bond to {}", s.atoms[far as usize].name),
+                            MenuAction::TurnBond(atom as u32, far),
+                        ));
+                    }
+                }
+            }
         } else {
             items.push(("Place docking box on an atom…".into(), MenuAction::PlaceBox));
         }
@@ -1668,6 +2103,23 @@ impl Viewer {
                     }
                 }
             }
+            MenuAction::GrowHere => {
+                if let Some((entity, atom)) = hit {
+                    self.active = Some(entity);
+                    self.build = None;
+                    cx.emit(ViewerEvent::BuildPicked(entity, atom));
+                }
+            }
+            // The clicked atom is held still and the far side swings, which is
+            // what someone pointing at an atom expects.
+            MenuAction::TurnBond(near, far) => {
+                if let Some((entity, _)) = hit {
+                    self.active = Some(entity);
+                    if let Err(why) = self.start_twist(entity, near, far, cx) {
+                        self.error = Some(why);
+                    }
+                }
+            }
             MenuAction::SelectResidue => {
                 if let Some((entity, atom)) = hit {
                     let s = &self.entities[entity].structure;
@@ -1701,6 +2153,11 @@ impl Viewer {
         cx.notify();
     }
 
+    fn toggle_build(&mut self, mode: BuildMode, cx: &mut Context<Self>) {
+        let next = if self.build == Some(mode) { None } else { Some(mode) };
+        self.set_build_mode(next, cx);
+    }
+
     fn toggle_measure(&mut self, mode: MeasureMode, cx: &mut Context<Self>) {
         let next = if self.measure == Some(mode) { None } else { Some(mode) };
         self.set_measure_mode(next, cx);
@@ -1719,11 +2176,16 @@ impl Viewer {
             return;
         }
         match key {
+            "t" if self.torsion.is_some() => self.confirm_twist(cx),
+            "t" => self.toggle_build(BuildMode::Twist, cx),
+            "b" => self.toggle_build(BuildMode::Attach, cx),
+            "f" if self.torsion.is_some() => self.flip_twist(cx),
             "g" => self.start_pose(PoseMode::Grab, cx),
             "r" => self.start_pose(PoseMode::Rotate, cx),
             "x" if self.pose.is_some() => self.set_pose_axis(Axis::X, cx),
             "y" if self.pose.is_some() => self.set_pose_axis(Axis::Y, cx),
             "z" if self.pose.is_some() => self.set_pose_axis(Axis::Z, cx),
+            "enter" if self.torsion.is_some() => self.confirm_twist(cx),
             "enter" => self.confirm_pose(cx),
             "escape" if self.menu.is_some() => {
                 self.menu = None;
@@ -1734,6 +2196,8 @@ impl Viewer {
                 self.pending.clear();
                 cx.notify();
             }
+            "escape" if self.torsion.is_some() => self.cancel_twist(cx),
+            "escape" if self.build.is_some() => self.set_build_mode(None, cx),
             "escape" if self.pose.is_none() && self.measure.is_some() => self.set_measure_mode(None, cx),
             "escape" => self.cancel_pose(cx),
             "m" => self.toggle_measure(MeasureMode::Distance, cx),
@@ -1870,6 +2334,15 @@ impl Viewer {
         {
             return;
         }
+        if self.torsion.is_some() {
+            // The click that commits must not also be read as a selection.
+            self.swallow_up = true;
+            match event.button {
+                MouseButton::Left => self.confirm_twist(cx),
+                _ => self.cancel_twist(cx),
+            }
+            return;
+        }
         if self.pose.is_some() {
             match event.button {
                 MouseButton::Left => self.confirm_pose(cx),
@@ -1885,6 +2358,15 @@ impl Viewer {
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, hovered: bool, scale: f32, cx: &mut Context<Self>) {
+        if let Some(t) = &mut self.torsion {
+            if t.start_mouse.is_none() {
+                t.start_mouse = Some(event.position);
+            }
+            t.mouse = Some(event.position);
+            t.snap = event.modifiers.shift;
+            self.update_twist(cx);
+            return;
+        }
         if self.box_drag.is_some() {
             self.drag_box(event.position, cx);
             return;
@@ -1959,6 +2441,30 @@ impl Viewer {
                 }
                 return;
             }
+            if let Some(mode) = self.build {
+                if let Some((entity, atom)) = picked {
+                    let name = self.entities[entity].name.clone();
+                    // All the picks of one bond must be on the same object.
+                    if self.pending.first().is_some_and(|p| p.entity != name) {
+                        self.pending.clear();
+                    }
+                    self.pending.push(AtomRef { entity: name, atom });
+                    if self.pending.len() >= mode.atoms() {
+                        let picks: Vec<usize> = self.pending.iter().map(|p| p.atom).collect();
+                        self.pending.clear();
+                        match mode {
+                            BuildMode::Attach => cx.emit(ViewerEvent::BuildPicked(entity, picks[0])),
+                            BuildMode::Twist => {
+                                if let Err(why) = self.start_twist(entity, picks[0] as u32, picks[1] as u32, cx) {
+                                    self.error = Some(why);
+                                }
+                            }
+                        }
+                    }
+                    cx.notify();
+                }
+                return;
+            }
             if let Some(mode) = self.measure {
                 if let Some((entity, atom)) = picked {
                     let name = self.entities[entity].name.clone();
@@ -1992,6 +2498,11 @@ impl Viewer {
 
     fn scroll(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
         let dy = f32::from(event.delta.pixel_delta(px(20.0)).y);
+        if let Some(t) = &mut self.torsion {
+            t.steps += if dy > 0.0 { 1 } else { -1 };
+            self.update_twist(cx);
+            return;
+        }
         if let Some(pose) = &mut self.pose {
             pose.depth -= dy * 0.02;
             self.update_pose(cx);
@@ -2199,7 +2710,10 @@ impl Render for Viewer {
                 )
         });
 
-        let badge = self.pose_badge().map(|text| {
+        // A twist shows its angle and fit where a pose shows its offset, and
+        // the border turns red when the branch is somewhere it cannot be.
+        let clear = self.torsion.as_ref().is_none_or(|t| t.feedback.is_clear());
+        let badge = self.twist_badge().or_else(|| self.pose_badge()).map(|text| {
             div()
                 .absolute()
                 .bottom_3()
@@ -2212,9 +2726,9 @@ impl Render for Viewer {
                         .px_3()
                         .py_1()
                         .rounded_md()
-                        .bg(rgb(0x2b3a57))
+                        .bg(if clear { rgb(0x2b3a57) } else { rgb(0x4a2b2b) })
                         .border_1()
-                        .border_color(rgb(0x4c8bf5))
+                        .border_color(if clear { rgb(0x4c8bf5) } else { rgb(0xf5564c) })
                         .text_sm()
                         .text_color(rgb(0xe8eefc))
                         .child(text),
