@@ -18,11 +18,22 @@ pub struct Config {
     /// downloads it; the Docker image is built from this folder.
     #[serde(default)]
     pub frodock_dir: Option<PathBuf>,
+    /// A folder of your own fragment tables (`*.tsv`), merged after the
+    /// bundled set in the Build tab. One fragment per line:
+    /// `name`, SMILES with one `[*]`, class, note.
+    #[serde(default)]
+    pub fragments_dir: Option<PathBuf>,
     /// Last-used job parameters (what the job dialogs open with, and what the
     /// assistant's tools fall back to).
     pub job_defaults: JobDefaults,
     /// Panel shown beside the left rail.
     pub left_tab: LeftTab,
+    /// Licences the user has accepted (by `jobs::Licence::key`) before a
+    /// third-party image was downloaded.
+    pub accepted_licences: Vec<String>,
+    /// Sites the assistant may read with `fetch_url` without asking
+    /// (`nature.com` covers its subdomains).
+    pub web_sites: Vec<String>,
 }
 
 /// The tabs of the left rail.
@@ -34,16 +45,18 @@ pub enum LeftTab {
     Jobs,
     Results,
     Measure,
+    Build,
     Views,
 }
 
 impl LeftTab {
-    pub const ALL: [LeftTab; 6] = [
+    pub const ALL: [LeftTab; 7] = [
         LeftTab::Project,
         LeftTab::Scene,
         LeftTab::Jobs,
         LeftTab::Results,
         LeftTab::Measure,
+        LeftTab::Build,
         LeftTab::Views,
     ];
 
@@ -54,6 +67,7 @@ impl LeftTab {
             LeftTab::Jobs => "Jobs",
             LeftTab::Results => "Results",
             LeftTab::Measure => "Measure",
+            LeftTab::Build => "Build",
             LeftTab::Views => "Views",
         }
     }
@@ -77,6 +91,8 @@ pub struct JobDefaults {
     pub ad_modes: u32,
     pub ad_covalent: bool,
     pub ad_warhead: jobs::autodock::Warhead,
+    /// Protein docking effort the dialog opens with.
+    pub dock_effort: jobs::rosetta::Effort,
 }
 
 impl Default for JobDefaults {
@@ -94,6 +110,7 @@ impl Default for JobDefaults {
             ad_modes: 9,
             ad_covalent: false,
             ad_warhead: jobs::autodock::Warhead::Acrylamide,
+            dock_effort: jobs::rosetta::Effort::Standard,
         }
     }
 }
@@ -106,8 +123,11 @@ impl Default for Config {
             providers: Provider::defaults(),
             active_provider: 0,
             frodock_dir: None,
+            fragments_dir: None,
             job_defaults: JobDefaults::default(),
             left_tab: LeftTab::Project,
+            accepted_licences: Vec::new(),
+            web_sites: Vec::new(),
         }
     }
 }
@@ -178,6 +198,19 @@ impl Config {
         self.recent_projects.insert(0, root);
         self.recent_projects.truncate(10);
         self.save();
+    }
+
+    /// May the assistant read pages on `host` without asking?
+    pub fn web_site_allowed(&self, host: &str) -> bool {
+        self.web_sites.iter().any(|s| sources::web::within(host, s))
+    }
+
+    pub fn allow_web_site(&mut self, site: &str) {
+        if !self.web_site_allowed(site) {
+            self.web_sites.push(site.to_lowercase());
+            self.web_sites.sort();
+            self.save();
+        }
     }
 
     pub fn provider(&self) -> Option<&Provider> {

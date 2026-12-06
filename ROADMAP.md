@@ -31,8 +31,8 @@ multi-model files load as frames with playback.
 
 ### M2 — Posing (Blender-style)
 **G** grabs, **R** rotates, **X/Y/Z** lock an axis, click/Enter confirms,
-Esc cancels, Ctrl+Z/Ctrl+Shift+Z undo and redo. "Apply transform" bakes the
-move into the coordinates; "Export pose" writes the posed structure into the
+Esc cancels, Ctrl+Z/Ctrl+Shift+Z undo and redo. "Make position permanent" bakes the
+move into the coordinates; "Save moved copy to project" writes the posed structure into the
 project as docking input.
 
 ### M3 — Alignment
@@ -97,7 +97,7 @@ The pocket half of the AR-V7 pipeline (Karatzas, Brotzakis & Sarimveis,
   ```
 
   `#` starts a comment, `>`/`<` read as `>=`/`<=`, and an empty list means no
-  filtering. `Show all` and `Paper defaults` are one click. A name that is
+  filtering. `No filters` and `Published filters` are one click. A name that is
   not a built-in metric is read as a per-residue property, so a misspelling
   is reported with the names available rather than silently rejecting every
   cavity.
@@ -263,11 +263,193 @@ test yet). Assistant tools: `measure`, `find_contacts`, `set_dock_box`,
 
 ---
 
+## Results stay with their protein, and clearer actions
+
+- Cavities, docking poses and split-off ligands follow the protein they came from, including
+  through undo, reset and superposition. The docking box's centre follows too; it cannot rotate,
+  so the app says when the protein has turned. A result moved on its own is marked "moved" and
+  **Reset position** puts it back. Docking jobs record where the receptor was, so a run that
+  finishes after you moved it still lands on it. Jobs from before this assume it had not moved.
+- Clicking a cavity, pocket or pose loads what is missing, marks and labels it, and leaves the
+  camera alone; previous / next (↑ ↓) step through, **Zoom to** moves the camera on request.
+- An action bar under the 3D view replaces the per-row and Scene-tab buttons; "Align" became
+  **Superpose onto…**, which names both objects. One undo history covers moves and removals.
+- Every button has a tooltip; **?** lists the controls.
+
+## Adding molecules
+
+One **+ Add molecule…** button for SMILES and files. SMILES (and flat 2D drawings) get a 3D
+shape from RDKit in the AutoDock image: one conformer, not a conformer search; salts are
+dropped and unspecified stereocentres are reported. Small-molecule CIF and V3000 are read
+natively. Not covered: MOL2, crystal symmetry expansion, more than 25 molecules per SDF.
+*Verified in the container: aspirin from SMILES through docking's ligand preparation; a flat
+drawing keeps its stereochemistry.*
+
+---
+
+## Building molecules in the pocket
+
+The **Build** tab grows a bound ligand where it sits. Pick a hydrogen in the 3D view, choose
+from 43 bundled fragments (or your own `.tsv` folder), and RDKit bonds it on in the AutoDock
+image. Everything is reachable by right-clicking an atom as well as from the panel: a hydrogen
+offers *Grow a fragment from this hydrogen*, and any atom lists the bonds at it that turn, by
+the name of the atom at the far end — one click instead of two, with the atom you pointed at
+held still. Turn any bond by hand with `T` too: the mouse turns it, the wheel steps 5°, Shift snaps,
+`F` turns the other side, and a badge reports the clashes, H-bonds and contacts live, naming
+the residue the ligand is pressing into. Then score it with Vina, on demand only — **Settle
+and score** (`--local_only`) or **Score as it is** (`--score_only`). Every edit becomes a
+project version linked to its parent, so the tab shows the path the design took with each
+step's score and the change from the step before, and any earlier version can be reopened.
+
+The attachment keeps the pose, which is the whole point: the fragment is shaped on its own,
+placed rigidly along the direction the hydrogen already pointed in, turned about the new bond
+to the angle that fits the pocket best, and then relaxed with **every inherited atom held
+fixed**. Constrained embedding was rejected for this: it re-embeds the whole molecule and only
+*restrains* the existing atoms, so a docked ligand drifts out of the pose it was docked into.
+
+Turning a bond stays interactive against a whole protein because the branch moves rigidly about
+a fixed axis, so everything it can ever reach lies inside one sphere about the pivot. Filtering
+the scene with that sphere once, at the start, is exact for the whole drag rather than a guess
+at a safe margin — and there is a test that samples the full turn and proves nothing excluded
+is ever reachable.
+
+Not covered: no 2D drawing canvas; no stereochemistry control at the new bond; attachment only
+at hydrogens, so no ring fusion or scaffold replacement; no R-group enumeration or automatic
+growing; no conformer search over all torsions at once; the protein is rigid throughout and is
+not in RDKit's force field; protonation is not recomputed after an attach; macrocycles are
+treated as rigid; a minimised pose is scored but its coordinates are not offered back as a
+version; and a ligand with no hydrogens or with bond orders guessed from distances (anything
+taken straight from a PDB) must be rebuilt from SMILES first — the tab says so and offers the
+button.
+
+*Verified in the container on 1HSG: indinavir rebuilt with hydrogens in the crystal pocket,
+then grown at five positions. All 91 inherited atoms moved **0.000000 Å**; the new C–C bond came
+out at 1.525 Å. The pocket scan is real — with a wall placed where the fragment had gone, it
+turned from 110° to 195° to avoid it. Fragment size orders the outcome as a tight pocket should:
+fluorine and hydroxyl always clear the protein (2.2–3.3 Å), methyl is marginal (0.04–0.35 Å
+overlap), phenyl clashes everywhere, which is correct for an optimised drug that already fills
+its site. Ring and torsion counts for indinavir (28 ring bonds, 12 rotatable) match PubChem.*
+
+---
+
+## Protein–protein docking with Rosetta
+
+`Dock proteins…` (Jobs tab) is one guided dialog over three engines. What it does, and what was
+measured with Rosetta 2025.51 (image `rosettacommons/rosetta:serial-420`) on a 24-thread laptop:
+
+- **Methods:** refine in place (`-docking_local_refine`), local search (`-dock_pert 3 8`), global
+  search (`-randomize1 -randomize2 -spin`), and a hybrid where FRODOCK's best poses are refined.
+  Ensembles: several frames of a partner become several starting poses, ranked together.
+- **Ranking uses the interface score `I_sc`.** On barnase–barstar, the lowest *total* score was a wrong
+  pose (7.9 Å off) and the best `I_sc` was the right one (1.1 Å). `InterfaceAnalyzer` then gives
+  binding energy, buried area and unsatisfied H-bonds; it also scores a hand-placed pair in seconds.
+- **Cost, measured:** about 12 s per decoy for 199 residues and 80 s for 791 (SARS-CoV-2 RBD with
+  ACE2), and 623 s for 3,924 residues (SARS-CoV-2 spike trimer with a 24-chain Aβ42 filament frame;
+  about 15 min per process including start-up, 1.9 GB; prepacking it took 83 s). A power law through the
+  first two predicted 730 s for the third. At that size a global search needing thousands of decoys
+  would take days even on 24 threads, which is why the app recommends FRODOCK first. Running 12
+  processes at once was about twice as slow per decoy as running 4 (memory bandwidth and shared
+  cores), so the estimate shows a range. The app corrects it from the first decoys of a run.
+- **What a run looks like, measured:** RBD–ACE2 moved 8 Å and 25° from the crystal pose, 96 local
+  decoys on 12 processes, 908 s (estimated 11–16 min): 42 decoys within 4 Å interface RMSD of the
+  crystal pose, none within 2 Å; 9 of the 10 best by interface score were within 4 Å, the single best
+  was 5.0 Å. So the ranking enriches good poses but 96 decoys do not settle it; 5 decoys from a random
+  start on barnase–barstar found nothing near the native pose. Rosetta practice is hundreds to thousands
+  of decoys, which is what the presets use. A docking score ranks poses; it does not show that a
+  complex forms.
+- **The hybrid stage, run on real data:** the top 2 poses of your earlier FRODOCK job (a 583-residue
+  protein against a 24-chain, 1,008-residue filament frame, 26 chains), 4 decoys, 341 s, ranked with
+  interface scores. FRODOCK poses are exact rigid motions of the ligand sent (fit RMSD 0.0005 Å) and
+  omit hydrogens; the hand-off matches on heavy atoms. The first partner keeps its position (verified: 0.000 Å
+  shift) and the second moves, so poses are attached to the first.
+- **Not yet verified:** the hybrid on a spike-sized pair, the dialogs by hand (they were opened in the real app and drawn correctly, but not clicked through), arm64 images.
+- **Not used yet:** Foundry (RoseTTAFold3 complex prediction, ProteinMPNN, RFdiffusion3), AlphaRED,
+  PatchMAN, PiCAP: see the plan in the repository history.
+
+---
+
+## Interaction partners from STRING *(done; verified on AR and TP53)*
+
+- **`string_network`:** the assistant finds a protein's partners in STRING and the links among them, each
+  with its seven evidence channels. The protein can be named by a project structure, a UniProt accession or a
+  gene name. A PDB structure is mapped to UniProt chain by chain through SIFTS (PDBe), and an AlphaFold model
+  carries its accession. Partners are mapped to reviewed UniProt entries (UniProt's STRING cross-reference,
+  then gene name in that species). The network is stored in the project's `networks` table. STRING is paced to
+  one request a second, and only identifiers are sent.
+- **`string_edge`:** one link in full, taken from the stored network, or asked of STRING for two proteins not in it.
+- **`load_network_proteins`:** partners' structures go into the project and the scene. `auto` takes the
+  best-resolved PDB entry and falls back to AlphaFold. The report gives how much of the protein the entry
+  covers, since the best-resolved entry is often one domain (EP300: 114 of 2414 residues). A partner already in
+  the project is reused.
+- **Network tab:** next to 3D in the centre. The query is in the middle and partners sit on a ring by score.
+  A link's colour is its strongest channel and its width the combined score. Clicking a protein or a link
+  shows its details, a protein's structure can be loaded from there, and partners already loaded are marked.
+  Data: STRING, CC BY 4.0.
+- **Verified:** a scripted run (`OPENMOLS_TOOL_SCRIPT`) went from 2AM9 to the AR network (10 partners, 16 partner
+  links), then an edge, then 3 partners loaded; the tab was checked on screen.
+- **Not yet:** pan and zoom, a force layout for large networks, marks across networks (a partner loaded from one
+  network is not marked in another).
+
+## MD system builder and runs *(scripts verified locally; images not yet built)*
+Assistant tools `build_md_system`, `run_md` and `md_status` (`crates/app/src/md_tools.rs`). Each takes scene
+entities in their current poses, and every field of `jobs::md::SystemSpec` can be set through `options`. The scripts
+are `crates/jobs/src/md_*.py`; the images are `docker/{md-build,md-martini,calvados,md-run}`.
+- **All-atom** (`md_build.py`, OpenMM 8):
+  - PDBFixer repair (`fill_missing`: atoms, internal loops or everything);
+  - protonation by OpenMM's rules or PROPKA (pdb2pqr);
+  - CHARMM36m (2024 port), ff19SB or ff14SB with their own or another water; OpenFF or GAFF2 ligands from an SDF
+    or a PDB plus SMILES;
+  - cubic, dodecahedral or octahedral box, padding, salt;
+  - one-lipid membranes. Transmembrane proteins use `addMembrane`. A peripheral protein is set 0.4 nm above a bare
+    bilayer, and the box is extended and refilled. `addMembrane` cannot do this itself: it relaxes lipids in the
+    patch's few-nm box, where a protein above the bilayer meets the lower leaflet's image and the run gives NaN;
+  - minimisation as the check.
+  - OpenMM gets `system.xml` and a PDB. GROMACS: CHARMM36m is built with `pdb2gmx` from the official port, and AMBER
+    is converted by ParmEd.
+  - ParmEd's conversion is refused when it would lose terms: ff19SB's 13 residue-specific CMAP grids collapsed into
+    one, and OPC's virtual site was dropped. Both were seen on 1UGM, so ff19SB and four-site water run on OpenMM.
+- **Martini 3** (`md_martini.py`):
+  - PDBFixer, then martinize2 (DSSP through mdtraj; elastic network, Go model or neither);
+  - insane for water, salt and mixed membranes (peripheral or transmembrane);
+  - the Martini 3.0.0 release files (Apache-2.0);
+  - grompp and minimisation as the check.
+  - Lipids are those in the 3.0.0 release: no cholesterol or PIPs yet.
+- **CALVADOS 3** (`md_calvados.py`):
+  - whole chains (PDBFixer builds the gaps and termini);
+  - folded domains from pLDDT, DSSP or given ranges, restrained harmonically. Confident stretches shorter than 25
+    residues stay free and are listed, as AR's polyQ helix is;
+  - a 1000-step CPU run as the check.
+- **Runs** (`md_run.py`):
+  - OpenMM (CUDA, then OpenCL, then CPU): restrained equilibration, then NPT production, semi-isotropic with a
+    membrane; heavy hydrogens for a 4 fs step;
+  - GROMACS with POSRES equilibration;
+  - CALVADOS with its own 10 fs step;
+  - `progress.json` for `md_status`;
+  - the trajectory without water and ions, made whole, as DCD beside a PDB, which loads as frames
+    (`molecule::dcd`, `Structure::load` picks up `x.dcd` beside `x.pdb`, thinned to 2000 frames).
+- **Verified here (Windows, Python venv, no Docker):**
+  - LC3B (1UGM) built with ff14SB for GROMACS, CHARMM36m for OpenMM and ff19SB/OPC for OpenMM;
+  - LC3B in Martini 3, in water and on POPC:POPE (peripheral, about 1.1 nm above the phosphates). Topology and
+    coordinates matched atom for atom.
+  - Full-length AR (AlphaFold) in CALVADOS: DBD and LBD restrained, NTD free.
+  - LC3B peripheral on all-atom POPE (CHARMM36m): 179k atoms, 508 lipids, a 12.3 x 11.7 nm patch (OpenMM tiles
+    whole patches); minimised without clashes. It is slow: about 10 minutes, mostly `addSolvent`.
+  - Short runs of all three on OpenMM (OpenCL on the RTX 4070) gave loadable trajectories.
+- **Not yet:**
+  - building and running the four images, including GROMACS (no `gmx` here, so `pdb2gmx`/grompp are unchecked);
+  - the CHARMM36m GROMACS route;
+  - mixed all-atom membranes (packmol-memgen);
+  - the LC3-II Gly-PE anchor (refused until the link has parameters);
+  - CGenFF ligands; Espaloma (left out of the image: PyTorch);
+  - a build dialog in the UI (the assistant tools only).
+
+---
+
 ## File formats
 
 Structures load from PDB (`.pdb`, biological assemblies `.pdb1`…, `.ent`,
-`.brk`), mmCIF (`.cif`, `.mmcif`) and MDL (`.sdf`, `.mol`), each optionally
-gzipped. Short `ATOM`/`HETATM` lines from external tools are padded and given
+`.brk`) and mmCIF (`.cif`, `.mmcif`), each optionally gzipped; small-molecule CIF and
+MDL (`.sdf`, `.mol`), uncompressed. Short `ATOM`/`HETATM` lines from external tools are padded and given
 an element guessed from the atom name, so FRODOCK poses and pyKVFinder cavity
 grids load as they are.
 

@@ -9,11 +9,13 @@
 //!
 //! Everything the panels and the LLM tools need is a public method here.
 
-use crate::annotations::{self, Annotation, AtomRef, MeasureMode};
+use crate::annotations::{self, Annotation, AtomRef, BoxAnchor, MeasureMode};
+use crate::links::{self, Link};
+use crate::torsion::{self, Torsion};
 use std::hash::{Hash, Hasher};
 use glam::{Mat4, Quat, Vec3};
 use gpui::{
-    Bounds, Context, Corners, DispatchPhase, EventEmitter, FocusHandle, IntoElement, KeyDownEvent,
+    Bounds, Context, Corners, DispatchPhase, EventEmitter, FocusHandle, HitboxBehavior, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
     RenderImage, ScrollWheelEvent, Styled, Task, Window, canvas, div, prelude::*, px, rgb,
 };
@@ -42,9 +44,67 @@ pub struct ViewerEntity {
     /// A translucent or wireframe surface around some of this entity's atoms.
     pub volume: Option<render::Volume>,
     volume_dirty: bool,
-    undo: Vec<Mat4>,
-    redo: Vec<Mat4>,
+    /// What this object follows when that moves.
+    pub link: Option<Link>,
     geometry_dirty: bool,
+}
+
+impl links::Placed for ViewerEntity {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn transform(&self) -> Mat4 {
+        self.transform
+    }
+    fn link(&self) -> Option<&Link> {
+        self.link.as_ref()
+    }
+    fn set_link(&mut self, link: Option<Link>) {
+        self.link = link;
+    }
+}
+
+impl ViewerEntity {
+    /// A copy that only needs to carry the name, for redoing a removal.
+    fn placeholder(&self) -> ViewerEntity {
+        ViewerEntity {
+            name: self.name.clone(),
+            structure: self.structure.clone(),
+            structure_id: self.structure_id,
+            components: Vec::new(),
+            selection: Vec::new(),
+            transform: self.transform,
+            visible: self.visible,
+            frame: self.frame,
+            volume: None,
+            volume_dirty: false,
+            link: None,
+            geometry_dirty: false,
+        }
+    }
+}
+
+/// One undoable change to the scene.
+enum Edit {
+    /// `(object, transform before, transform after)`: one move, with whatever followed.
+    Moved(Vec<(String, Mat4, Mat4)>),
+    Removed {
+        entity: Box<ViewerEntity>,
+        index: usize,
+        /// Links of the objects that were following it.
+        followers: Vec<(String, Link)>,
+    },
+    /// One entity's coordinates before and after a bond was turned.
+    ///
+    /// Edits that add or remove atoms are deliberately not here: those are
+    /// project versions, and the honest way back from one is to open its
+    /// parent, which cannot drift out of step with what is on disk the way an
+    /// undo stack holding stale atom indices would.
+    Twisted {
+        entity: String,
+        before: Vec<Vec3>,
+        after: Vec<Vec3>,
+    },
 }
 
 impl ViewerEntity {
@@ -73,6 +133,8 @@ pub struct EntityState {
     pub frame: usize,
     #[serde(default = "yes")]
     pub visible: bool,
+    #[serde(default)]
+    pub link: Option<Link>,
 }
 
 fn yes() -> bool {
@@ -99,11 +161,45 @@ pub struct ViewState {
     pub annotation_hidden: Vec<bool>,
 }
 
+/// A job result to mark on the rendered image. The camera is left alone.
+pub struct Mark {
+    /// Shown in a label at the middle of `label_atoms`.
+    pub text: String,
+    /// Object and atoms the label sits on.
+    pub label_entity: String,
+    pub label_atoms: Vec<usize>,
+    /// Draw only these atoms of this object solid and the rest of it faint.
+    pub solo: Option<(String, Vec<usize>)>,
+    /// Select these atoms (shown as sticks): the residues lining a pocket.
+    pub lining: Option<(String, Vec<usize>)>,
+}
+
+/// What an object looked like before a [`Mark`] changed it.
+struct Look {
+    entity: String,
+    components: Vec<Component>,
+    selection: Vec<usize>,
+    volume: Option<render::Volume>,
+}
+
+struct Marked {
+    mark: Mark,
+    before: Vec<Look>,
+}
+
 pub enum ViewerEvent {
+    /// `?` was pressed: show or hide the controls list.
+    ToggleHelp,
+    /// Up or down was pressed while a result is marked.
+    StepResult(i32),
     /// Something was picked (or the selection cleared) by clicking.
     Picked(Option<(usize, usize)>),
     /// Entities were added, removed, renamed or re-posed.
     SceneChanged,
+    /// A hydrogen was clicked while building: `(entity, atom)`.
+    BuildPicked(usize, usize),
+    /// An entity's atoms changed: coordinates, or the molecule itself.
+    StructureEdited(usize),
 }
 
 impl EventEmitter<ViewerEvent> for Viewer {}
@@ -125,6 +221,8 @@ struct Pose {
     mode: PoseMode,
     entity: usize,
     start_transform: Mat4,
+    /// Transforms of the object and its followers when posing began.
+    start: Vec<(String, Mat4)>,
     start_mouse: Option<Point<Pixels>>,
     mouse: Option<Point<Pixels>>,
     /// Movement along the view direction (wheel), Å.
@@ -152,6 +250,10 @@ enum MenuAction {
     PlaceBox,
     ToggleVolume,
     ClearMeasurements,
+    /// Grow a fragment where this hydrogen is.
+    GrowHere,
+    /// Turn the bond from the clicked atom to this neighbour.
+    TurnBond(u32, u32),
 }
 
 /// The right-click menu, in viewport coordinates.
@@ -200,6 +302,11 @@ pub struct Viewer {
     /// The next click on an atom centres a new docking box there.
     placing_box: bool,
     menu: Option<Menu>,
+    /// Scene-wide undo and redo, newest last.
+    history: Vec<Edit>,
+    undone: Vec<Edit>,
+    /// The job result being looked at.
+    marked: Option<Marked>,
     /// Skip the mouse-up that ends a click already used by the menu.
     swallow_up: bool,
     overlay_next: Option<render::Overlay>,
@@ -210,6 +317,35 @@ pub struct Viewer {
     /// Click-to-measure: what a click builds, and the atoms picked so far.
     measure: Option<MeasureMode>,
     pending: Vec<AtomRef>,
+    /// Building on a ligand: what the next click in the viewport means.
+    build: Option<BuildMode>,
+    /// A bond being turned by hand.
+    torsion: Option<Torsion>,
+}
+
+/// What the Build tab is waiting for a click on.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BuildMode {
+    /// Two bonded atoms: the bond between them is turned.
+    Twist,
+    /// A hydrogen: the next fragment is attached there.
+    Attach,
+}
+
+impl BuildMode {
+    fn atoms(self) -> usize {
+        match self {
+            BuildMode::Twist => 2,
+            BuildMode::Attach => 1,
+        }
+    }
+
+    pub fn prompt(self) -> &'static str {
+        match self {
+            BuildMode::Twist => "click the two atoms of the bond to turn",
+            BuildMode::Attach => "click the hydrogen to grow from",
+        }
+    }
 }
 
 impl Viewer {
@@ -235,6 +371,9 @@ impl Viewer {
             box_drag: None,
             placing_box: false,
             menu: None,
+            history: Vec::new(),
+            undone: Vec::new(),
+            marked: None,
             swallow_up: false,
             overlay_next: None,
             overlay_fingerprint: 0,
@@ -242,6 +381,8 @@ impl Viewer {
             annotation_hidden: Vec::new(),
             measure: None,
             pending: Vec::new(),
+            build: None,
+            torsion: None,
         }
     }
 
@@ -314,6 +455,99 @@ impl Viewer {
         self.dirty = true;
     }
 
+    /// Change an entity's atom coordinates, marking everything that depends on
+    /// them.
+    ///
+    /// This is the only way coordinates should be written, because `mark`
+    /// alone leaves a Gaussian surface showing the old shape. `surface` says
+    /// whether to rebuild that surface: a drag passes `false` and sets it once
+    /// on commit, since rebuilding a surface per mouse move is the one thing
+    /// here that would actually cost frames.
+    ///
+    /// When the entity has frames, the new coordinates are written into the
+    /// active one as well, or the next `set_frame` would quietly undo the edit.
+    pub fn edit_structure<T>(
+        &mut self,
+        index: usize,
+        surface: bool,
+        f: impl FnOnce(&mut Structure) -> T,
+        cx: &mut Context<Self>,
+    ) -> Option<T> {
+        let e = self.entities.get_mut(index)?;
+        // A clone of this `Arc` held elsewhere (a running job, say) makes this
+        // a deep copy of the molecule rather than a write in place. That is
+        // worth avoiding on the drag path, but it is only ever a cost: the
+        // `MAX_ATOMS` guard bounds it, and it must never be an assertion,
+        // because a transient clone is perfectly normal.
+        let structure = Arc::make_mut(&mut e.structure);
+        let out = f(structure);
+        if !e.structure.frames.is_empty() {
+            let frame = e.frame.min(e.structure.frames.len() - 1);
+            let positions: Vec<Vec3> = e.structure.atoms.iter().map(|a| a.position).collect();
+            Arc::make_mut(&mut e.structure).frames[frame] = positions;
+        }
+        e.volume_dirty |= surface && e.volume.is_some();
+        self.mark(index);
+        cx.notify();
+        Some(out)
+    }
+
+    /// Replace an entity's molecule after an edit that changed its atoms,
+    /// keeping its representations, visibility and place in the scene.
+    ///
+    /// Atom indices do not survive this, so everything keyed by them is
+    /// cleared: the selection, the surface's per-atom arrays (whose length
+    /// must match the atom count), half-finished picks, annotations naming
+    /// this entity, the result being looked at, and both undo stacks — a
+    /// `Twisted` coordinate list would no longer be the right length.
+    pub fn replace_structure(
+        &mut self,
+        index: usize,
+        structure: Structure,
+        id: Option<Id>,
+        transform: Mat4,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(e) = self.entities.get_mut(index) else { return };
+        let name = e.name.clone();
+        e.structure = Arc::new(structure);
+        e.structure_id = id;
+        e.transform = transform;
+        e.selection = Vec::new();
+        e.frame = 0;
+        self.cancel_pose(cx);
+        self.torsion = None;
+        self.pending.clear();
+        self.annotations.retain(|a| !a.mentions(&name));
+        self.annotation_hidden.truncate(self.annotations.len());
+        self.marked = None;
+        self.history.clear();
+        self.undone.clear();
+        if self.entities[index].volume.is_some() {
+            let volume = self.default_volume(index);
+            let e = &mut self.entities[index];
+            e.volume = volume;
+            e.volume_dirty = true;
+        }
+        self.mark(index);
+        cx.emit(ViewerEvent::StructureEdited(index));
+        cx.emit(ViewerEvent::SceneChanged);
+        cx.notify();
+    }
+
+    /// Point an entity at a newly stored version of itself: the same atoms in
+    /// the scene, now kept in the project under their own id.
+    ///
+    /// The object keeps its name on purpose. It is still the same thing on
+    /// screen, and the Build tab's history is where the versions are named.
+    pub fn set_structure_version(&mut self, index: usize, id: Id, cx: &mut Context<Self>) {
+        if let Some(e) = self.entities.get_mut(index) {
+            e.structure_id = Some(id);
+            cx.emit(ViewerEvent::SceneChanged);
+            cx.notify();
+        }
+    }
+
     fn unique_name(&self, base: &str) -> String {
         if !self.entities.iter().any(|e| e.name == base) {
             return base.to_string();
@@ -340,8 +574,7 @@ impl Viewer {
             frame: 0,
             volume: None,
             volume_dirty: false,
-            undo: Vec::new(),
-            redo: Vec::new(),
+            link: None,
             geometry_dirty: true,
         });
         let index = self.entities.len() - 1;
@@ -366,6 +599,9 @@ impl Viewer {
         self.stop_playback();
         self.pose = None;
         self.entities.clear();
+        self.marked = None;
+        self.history.clear();
+        self.undone.clear();
         self.active = None;
         self.hover = None;
         self.resync = true;
@@ -374,12 +610,25 @@ impl Viewer {
         cx.notify();
     }
 
+    /// Take an object out of the scene (undoable). What followed it stays
+    /// where it is, detached.
     pub fn remove_entity(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index >= self.entities.len() {
-            return;
+        self.cancel_pose(cx);
+        if let Some(edit) = self.take_out(index) {
+            self.push_edit(edit);
+            cx.emit(ViewerEvent::SceneChanged);
+            cx.notify();
         }
-        self.pose = None;
-        self.entities.remove(index);
+    }
+
+    fn take_out(&mut self, index: usize) -> Option<Edit> {
+        if index >= self.entities.len() {
+            return None;
+        }
+        // The playback task holds an index into the scene.
+        self.stop_playback();
+        let entity = self.entities.remove(index);
+        let followers = links::release(&mut self.entities, &entity.name);
         self.active = match self.active {
             Some(a) if a == index => self.entities.len().checked_sub(1),
             Some(a) if a > index => Some(a - 1),
@@ -388,8 +637,38 @@ impl Viewer {
         self.hover = None;
         self.resync = true;
         self.dirty = true;
-        cx.emit(ViewerEvent::SceneChanged);
-        cx.notify();
+        Some(Edit::Removed { entity: Box::new(entity), index, followers })
+    }
+
+    fn put_back(&mut self, mut entity: ViewerEntity, index: usize, followers: &[(String, Link)]) -> usize {
+        let old = entity.name.clone();
+        entity.name = self.unique_name(&old);
+        entity.geometry_dirty = true;
+        let name = entity.name.clone();
+        let index = index.min(self.entities.len());
+        self.entities.insert(index, entity);
+        links::reattach(&mut self.entities, &name, followers);
+        self.active = Some(index);
+        self.hover = None;
+        self.resync = true;
+        self.dirty = true;
+        index
+    }
+
+    /// The name of the object whose removal would be undone next.
+    pub fn undoable_removal(&self) -> Option<&str> {
+        match self.history.last() {
+            Some(Edit::Removed { entity, .. }) => Some(&entity.name),
+            _ => None,
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.history.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.undone.is_empty()
     }
 
     pub fn set_active(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -460,7 +739,7 @@ impl Viewer {
         }
     }
 
-    fn set_entity_selection(&mut self, index: usize, atoms: Vec<usize>, cx: &mut Context<Self>) {
+    pub fn set_entity_selection(&mut self, index: usize, atoms: Vec<usize>, cx: &mut Context<Self>) {
         let focus = Component::new(Target::Selection, Representation::BallAndStick, Coloring::Element);
         let e = &mut self.entities[index];
         e.selection = atoms;
@@ -479,6 +758,12 @@ impl Viewer {
         let Some(e) = self.entities.get_mut(index) else { return };
         let frame = frame.min(e.structure.frame_count() - 1);
         if frame != e.frame {
+            // The snapshot a twist works from belongs to one frame, so
+            // stepping to another abandons it rather than mixing the two.
+            if self.torsion.as_ref().is_some_and(|t| t.entity == index) {
+                self.cancel_twist(cx);
+            }
+            let Some(e) = self.entities.get_mut(index) else { return };
             e.frame = frame;
             Arc::make_mut(&mut e.structure).set_frame(frame);
             self.mark(index);
@@ -523,20 +808,163 @@ impl Viewer {
 
     // ------------------------------------------------------------ transforms
 
-    fn push_undo(&mut self, index: usize, previous: Mat4) {
-        let e = &mut self.entities[index];
-        e.undo.push(previous);
-        e.redo.clear();
+    fn push_edit(&mut self, edit: Edit) {
+        self.history.push(edit);
+        self.undone.clear();
     }
 
-    /// Set an entity's transform (recorded for undo).
-    pub fn set_transform(&mut self, index: usize, transform: Mat4, cx: &mut Context<Self>) {
-        let Some(previous) = self.entities.get(index).map(|e| e.transform) else { return };
-        self.push_undo(index, previous);
-        self.entities[index].transform = transform;
+    /// The one place a transform is written: the docking box anchored to this
+    /// object goes with it.
+    fn place(&mut self, index: usize, transform: Mat4) {
+        let Some(e) = self.entities.get_mut(index) else { return };
+        if e.transform == transform {
+            return;
+        }
+        let delta = transform * e.transform.inverse();
+        e.transform = transform;
+        let name = e.name.clone();
+        for a in &mut self.annotations {
+            if let Annotation::DockBox { center, anchor: Some(anchor), .. } = a
+                && anchor.entity == name
+            {
+                *center = delta.transform_point3(Vec3::from(*center)).to_array();
+            }
+        }
         self.dirty = true;
+    }
+
+    fn place_named(&mut self, name: &str, transform: Mat4) {
+        if let Some(i) = self.entities.iter().position(|e| e.name == name) {
+            self.place(i, transform);
+        }
+    }
+
+    /// `(name, transform)` of an object and everything following it.
+    fn group_transforms(&self, index: usize) -> Vec<(String, Mat4)> {
+        std::iter::once(index)
+            .chain(links::followers(&self.entities, index))
+            .filter_map(|i| self.entities.get(i).map(|e| (e.name.clone(), e.transform)))
+            .collect()
+    }
+
+    /// Record the move from `before` to the current transforms, if anything moved.
+    fn record_move(&mut self, before: Vec<(String, Mat4)>) {
+        let changes: Vec<(String, Mat4, Mat4)> = before
+            .into_iter()
+            .filter_map(|(name, from)| {
+                let to = self.entities.iter().find(|e| e.name == name)?.transform;
+                (from != to).then_some((name, from, to))
+            })
+            .collect();
+        if !changes.is_empty() {
+            self.push_edit(Edit::Moved(changes));
+        }
+    }
+
+    /// Move an object, and everything following it, to `transform` (undoable).
+    pub fn set_transform(&mut self, index: usize, transform: Mat4, cx: &mut Context<Self>) {
+        if index >= self.entities.len() {
+            return;
+        }
+        let before = self.group_transforms(index);
+        for (i, t) in links::moved(&self.entities, index, transform) {
+            self.place(i, t);
+        }
+        self.record_move(before);
         cx.emit(ViewerEvent::SceneChanged);
         cx.notify();
+    }
+
+    /// Put an object back where it belongs: beside what it follows, or at its
+    /// file coordinates. What follows it comes along.
+    pub fn reset_position(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.entities.len() {
+            let home = links::home(&self.entities, index);
+            self.set_transform(index, home, cx);
+        }
+    }
+
+    pub fn is_offset(&self, index: usize) -> bool {
+        links::is_offset(&self.entities, index)
+    }
+
+    pub fn leader_of(&self, index: usize) -> Option<usize> {
+        links::leader_of(&self.entities, index)
+    }
+
+    pub fn followers_of(&self, index: usize) -> Vec<usize> {
+        links::followers(&self.entities, index)
+    }
+
+    /// Make a freshly loaded result follow `leader`, placed at
+    /// `leader.transform * home`.
+    pub fn attach_result(&mut self, child: usize, leader: usize, home: Mat4, cx: &mut Context<Self>) {
+        if child == leader || links::follows(&self.entities, leader, child) {
+            return;
+        }
+        let Some((name, at)) = self.entities.get(leader).map(|e| (e.name.clone(), e.transform)) else { return };
+        let Some(e) = self.entities.get_mut(child) else { return };
+        e.link = Some(Link { leader: name, home });
+        self.place(child, at * home);
+        cx.emit(ViewerEvent::SceneChanged);
+        cx.notify();
+    }
+
+    /// `leader` now stands in for the removed object `old`, whose transform
+    /// `old_transform` is written into its coordinates. What followed `old`
+    /// (`released`) follows it instead, without moving, and so does a docking
+    /// box anchored there.
+    pub fn take_over(
+        &mut self,
+        leader: usize,
+        old: &str,
+        old_transform: Mat4,
+        released: Vec<(String, Link)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(name) = self.entities.get(leader).map(|e| e.name.clone()) else { return };
+        let released: Vec<(String, Link)> = released
+            .into_iter()
+            .map(|(follower, link)| (follower, Link { leader: link.leader, home: old_transform * link.home }))
+            .collect();
+        links::reattach(&mut self.entities, &name, &released);
+        let turned = self.entities[leader].transform.to_scale_rotation_translation().1;
+        for a in &mut self.annotations {
+            if let Annotation::DockBox { anchor: Some(anchor), .. } = a
+                && anchor.entity == old
+            {
+                anchor.entity = name.clone();
+                anchor.rotation = turned.to_array();
+            }
+        }
+        cx.emit(ViewerEvent::SceneChanged);
+        cx.notify();
+    }
+
+    /// The links of the objects directly following `index`.
+    pub fn follower_links(&self, index: usize) -> Vec<(String, Link)> {
+        let Some(name) = self.entities.get(index).map(|e| &e.name) else { return Vec::new() };
+        self.entities
+            .iter()
+            .filter_map(|e| e.link.as_ref().filter(|l| &l.leader == name).map(|l| (e.name.clone(), l.clone())))
+            .collect()
+    }
+
+    /// Make `child` follow `leader` from where it is now.
+    pub fn attach(&mut self, child: usize, leader: usize, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        let link = links::link_in_place(&self.entities, child, leader).map_err(anyhow::Error::msg)?;
+        self.entities[child].link = Some(link);
+        cx.emit(ViewerEvent::SceneChanged);
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn detach(&mut self, child: usize, cx: &mut Context<Self>) {
+        if let Some(e) = self.entities.get_mut(child) {
+            e.link = None;
+            cx.emit(ViewerEvent::SceneChanged);
+            cx.notify();
+        }
     }
 
     /// Translate (Å, world axes) and rotate (degrees about world X/Y/Z, around
@@ -555,45 +983,103 @@ impl Viewer {
         self.set_transform(index, t, cx);
     }
 
-    pub fn undo(&mut self, cx: &mut Context<Self>) {
-        let Some(i) = self.active_index() else { return };
-        let e = &mut self.entities[i];
-        if let Some(prev) = e.undo.pop() {
-            e.redo.push(e.transform);
-            e.transform = prev;
-            self.dirty = true;
-            cx.notify();
+    /// Put an object's coordinates back to a remembered set, by name.
+    /// A length mismatch is ignored: the molecule has been replaced since,
+    /// and `replace_structure` clears the history for exactly that reason.
+    fn set_coordinates(&mut self, entity: &str, positions: &[Vec3], cx: &mut Context<Self>) {
+        let Some(index) = self.entities.iter().position(|e| e.name == entity) else { return };
+        if self.entities[index].structure.atoms.len() != positions.len() {
+            return;
         }
+        let positions = positions.to_vec();
+        self.edit_structure(
+            index,
+            true,
+            |s| {
+                for (atom, p) in s.atoms.iter_mut().zip(&positions) {
+                    atom.position = *p;
+                }
+            },
+            cx,
+        );
+        cx.emit(ViewerEvent::StructureEdited(index));
+    }
+
+    /// Undo the last move or removal, whatever is selected now.
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        self.cancel_pose(cx);
+        self.cancel_twist(cx);
+        let Some(edit) = self.history.pop() else { return };
+        let redo = match edit {
+            Edit::Moved(changes) => {
+                for (name, before, _) in &changes {
+                    self.place_named(name, *before);
+                }
+                Edit::Moved(changes)
+            }
+            Edit::Removed { entity, index, followers } => {
+                let index = self.put_back(*entity, index, &followers);
+                // Redo removes it again; remember where it is now.
+                Edit::Removed { entity: Box::new(self.entities[index].placeholder()), index, followers }
+            }
+            Edit::Twisted { entity, before, after } => {
+                self.set_coordinates(&entity, &before, cx);
+                Edit::Twisted { entity, before, after }
+            }
+        };
+        self.undone.push(redo);
+        cx.emit(ViewerEvent::SceneChanged);
+        cx.notify();
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) {
-        let Some(i) = self.active_index() else { return };
-        let e = &mut self.entities[i];
-        if let Some(next) = e.redo.pop() {
-            e.undo.push(e.transform);
-            e.transform = next;
-            self.dirty = true;
-            cx.notify();
+        self.cancel_pose(cx);
+        self.cancel_twist(cx);
+        let Some(edit) = self.undone.pop() else { return };
+        match edit {
+            Edit::Moved(changes) => {
+                for (name, _, after) in &changes {
+                    self.place_named(name, *after);
+                }
+                self.history.push(Edit::Moved(changes));
+            }
+            Edit::Removed { entity, .. } => {
+                if let Some(i) = self.entities.iter().position(|e| e.name == entity.name)
+                    && let Some(again) = self.take_out(i)
+                {
+                    self.history.push(again);
+                }
+            }
+            Edit::Twisted { entity, before, after } => {
+                self.set_coordinates(&entity, &after, cx);
+                self.history.push(Edit::Twisted { entity, before, after });
+            }
         }
+        cx.emit(ViewerEvent::SceneChanged);
+        cx.notify();
     }
 
     /// Bake the transform into the coordinates (all frames) and reset it.
+    /// Nothing moves on screen; the move history is cleared.
     pub fn apply_transform(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(e) = self.entities.get_mut(index) else { return };
-        let t = e.transform;
+        self.cancel_pose(cx);
+        let Some(old) = self.entities.get(index).map(|e| e.transform) else { return };
+        links::rebase(&mut self.entities, index, old);
+        let e = &mut self.entities[index];
         let s = Arc::make_mut(&mut e.structure);
         for atom in &mut s.atoms {
-            atom.position = t.transform_point3(atom.position);
+            atom.position = old.transform_point3(atom.position);
         }
         for frame in &mut s.frames {
             for p in frame.iter_mut() {
-                *p = t.transform_point3(*p);
+                *p = old.transform_point3(*p);
             }
         }
         e.transform = Mat4::IDENTITY;
-        e.undo.clear();
-        e.redo.clear();
+        self.history.clear();
+        self.undone.clear();
         self.mark(index);
+        cx.emit(ViewerEvent::SceneChanged);
         cx.notify();
     }
 
@@ -682,6 +1168,10 @@ impl Viewer {
             .iter()
             .filter_map(|&i| e.structure.atoms.get(i).map(|a| e.transform.transform_point3(a.position)))
             .collect();
+        self.focus_points(&points, cx);
+    }
+
+    fn focus_points(&mut self, points: &[Vec3], cx: &mut Context<Self>) {
         let Some(&first) = points.first() else { return };
         let (lo, hi) = points
             .iter()
@@ -695,6 +1185,126 @@ impl Viewer {
         self.camera.scene_radius = scene_radius.max(radius);
         self.dirty = true;
         cx.notify();
+    }
+
+    // ---------------------------------------------------------------- results
+
+    /// Mark a result, replacing any earlier mark.
+    pub fn set_mark(&mut self, mark: Mark, cx: &mut Context<Self>) {
+        self.clear_mark(cx);
+        let mut before = Vec::new();
+        let mut remember = |e: &ViewerEntity| {
+            before.push(Look {
+                entity: e.name.clone(),
+                components: e.components.clone(),
+                selection: e.selection.clone(),
+                volume: e.volume.clone(),
+            });
+        };
+        if let Some((name, atoms)) = &mark.solo
+            && let Some(i) = self.entities.iter().position(|e| &e.name == name)
+        {
+            let e = &mut self.entities[i];
+            remember(e);
+            let count = e.structure.atoms.len();
+            let mut others = vec![true; count];
+            for &a in atoms {
+                if let Some(o) = others.get_mut(a) {
+                    *o = false;
+                }
+            }
+            e.volume = others.iter().any(|&o| o).then(|| render::Volume {
+                selected: others,
+                colors: vec![[150, 162, 185, 40]; count],
+                wire: false,
+            });
+            e.volume_dirty = true;
+            e.selection = atoms.clone();
+            e.components = vec![Component::new(Target::Selection, Representation::GaussianSurface, Coloring::Residue)];
+            e.visible = true;
+            self.mark(i);
+        }
+        if let Some((name, atoms)) = &mark.lining
+            && let Some(i) = self.entities.iter().position(|e| &e.name == name)
+        {
+            remember(&self.entities[i]);
+            self.entities[i].visible = true;
+            self.set_entity_selection(i, atoms.clone(), cx);
+        }
+        self.marked = Some(Marked { mark, before });
+        self.dirty = true;
+        cx.emit(ViewerEvent::SceneChanged);
+        cx.notify();
+    }
+
+    /// Remove the mark and give the objects their earlier look back.
+    pub fn clear_mark(&mut self, cx: &mut Context<Self>) {
+        let Some(marked) = self.marked.take() else { return };
+        // Newest first, in case both changes touched the same object.
+        for look in marked.before.into_iter().rev() {
+            let Some(i) = self.entities.iter().position(|e| e.name == look.entity) else { continue };
+            let e = &mut self.entities[i];
+            e.components = look.components;
+            e.selection = look.selection;
+            e.volume = look.volume;
+            e.volume_dirty = true;
+            self.mark(i);
+        }
+        cx.emit(ViewerEvent::SceneChanged);
+        cx.notify();
+    }
+
+    /// An object's components and selection as they are without any mark.
+    fn own_look(&self, e: &ViewerEntity) -> (Vec<Component>, Vec<usize>) {
+        self.marked
+            .as_ref()
+            // The oldest saved look is the one from before the mark.
+            .and_then(|m| m.before.iter().find(|look| look.entity == e.name))
+            .map(|look| (look.components.clone(), look.selection.clone()))
+            .unwrap_or_else(|| (e.components.clone(), e.selection.clone()))
+    }
+
+    /// World positions of what is marked, for "Zoom to".
+    fn marked_points(&self) -> Vec<Vec3> {
+        let Some(marked) = &self.marked else { return Vec::new() };
+        let m = &marked.mark;
+        let mut points = self.points_of(&m.label_entity, &m.label_atoms);
+        if let Some((name, atoms)) = &m.lining {
+            points.extend(self.points_of(name, atoms));
+        }
+        points
+    }
+
+    fn points_of(&self, entity: &str, atoms: &[usize]) -> Vec<Vec3> {
+        let Some(e) = self.entities.iter().find(|e| e.name == entity && e.visible) else { return Vec::new() };
+        atoms
+            .iter()
+            .filter_map(|&i| e.structure.atoms.get(i).map(|a| e.transform.transform_point3(a.position)))
+            .collect()
+    }
+
+    /// Where the mark's label goes, if what it names is visible.
+    fn mark_label(&self) -> Option<annotations::Label> {
+        let m = &self.marked.as_ref()?.mark;
+        let points = self.points_of(&m.label_entity, &m.label_atoms);
+        if points.is_empty() {
+            return None;
+        }
+        let at = points.iter().copied().sum::<Vec3>() / points.len() as f32;
+        Some(annotations::Label { at, text: m.text.clone(), color: 0xffffff })
+    }
+
+    /// Move the camera to the marked result. Only ever on request.
+    pub fn zoom_to_mark(&mut self, cx: &mut Context<Self>) {
+        let points = self.marked_points();
+        self.focus_points(&points, cx);
+    }
+
+    /// Move the camera to one object.
+    pub fn zoom_to_entity(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(e) = self.entities.get(index) else { return };
+        let points: Vec<Vec3> = e.structure.atoms.iter().map(|a| e.transform.transform_point3(a.position)).collect();
+        self.focus_points(&points, cx);
     }
 
     // ----------------------------------------------------------- annotations
@@ -762,7 +1372,7 @@ impl Viewer {
     /// The docking box: the most recently added one.
     pub fn dock_box(&self) -> Option<([f32; 3], [f32; 3])> {
         self.annotations.iter().rev().find_map(|a| match a {
-            Annotation::DockBox { center, size } => Some((*center, *size)),
+            Annotation::DockBox { center, size, .. } => Some((*center, *size)),
             _ => None,
         })
     }
@@ -773,9 +1383,45 @@ impl Viewer {
         let mut kept = keep.iter();
         self.annotation_hidden.retain(|_| kept.next().copied().unwrap_or(true));
         self.annotations.retain(|a| !matches!(a, Annotation::DockBox { .. }));
-        self.annotations.push(Annotation::DockBox { center, size });
+        let anchor = self.box_anchor(Vec3::from(center));
+        self.annotations.push(Annotation::DockBox { center, size, anchor });
         self.dirty = true;
         cx.notify();
+    }
+
+    /// The protein a box at `at` belongs to: the one with an atom nearest to it.
+    fn box_anchor(&self, at: Vec3) -> Option<BoxAnchor> {
+        self.entities
+            .iter()
+            .filter_map(|e| {
+                let local = e.transform.inverse().transform_point3(at);
+                (0..e.structure.atoms.len())
+                    .filter(|&i| e.structure.kind(i) == molecule::AtomKind::Polymer)
+                    .map(|i| e.structure.atoms[i].position.distance_squared(local))
+                    .min_by(f32::total_cmp)
+                    .map(|d| (e, d))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(e, _)| BoxAnchor {
+                entity: e.name.clone(),
+                rotation: e.transform.to_scale_rotation_translation().1.to_array(),
+            })
+    }
+
+    /// Has the box's protein turned since the box was made? The box itself
+    /// cannot turn: docking engines take one aligned with the axes.
+    pub fn box_left_behind_by_rotation(&self) -> bool {
+        self.annotations.iter().rev().find_map(|a| match a {
+            Annotation::DockBox { anchor, .. } => Some(anchor.as_ref()),
+            _ => None,
+        })
+        .flatten()
+        .is_some_and(|anchor| {
+            self.entities.iter().find(|e| e.name == anchor.entity).is_some_and(|e| {
+                let now = e.transform.to_scale_rotation_translation().1;
+                now.angle_between(Quat::from_array(anchor.rotation)) > 2f32.to_radians()
+            })
+        })
     }
 
     /// Wrap atoms of `entity` in a translucent surface (`None` removes it).
@@ -846,14 +1492,18 @@ impl Viewer {
             entities: self
                 .entities
                 .iter()
-                .map(|e| EntityState {
+                .map(|e| {
+                    let (components, selection) = self.own_look(e);
+                    EntityState {
                     name: e.name.clone(),
                     structure_id: e.structure_id,
                     transform: e.transform,
-                    components: e.components.clone(),
-                    selection: e.selection.clone(),
+                    components,
+                    selection,
                     frame: e.frame,
                     visible: e.visible,
+                    link: e.link.clone(),
+                    }
                 })
                 .collect(),
             active: self.active,
@@ -872,6 +1522,7 @@ impl Viewer {
             e.components = state.components.clone();
             e.selection = state.selection.clone();
             e.visible = state.visible;
+            e.link = state.link.clone();
         }
         self.set_frame(index, state.frame, cx);
         self.mark(index);
@@ -885,16 +1536,14 @@ impl Viewer {
 
     pub fn start_pose(&mut self, mode: PoseMode, cx: &mut Context<Self>) {
         let Some(i) = self.active_index() else { return };
-        if let Some(pose) = &self.pose {
-            // Switching G <-> R keeps the original start transform.
-            let start = pose.start_transform;
-            self.entities[i].transform = start;
-        }
+        // Switching G <-> R starts again from where posing began.
+        self.cancel_pose(cx);
         self.drag = None;
         self.pose = Some(Pose {
             mode,
             entity: i,
             start_transform: self.entities[i].transform,
+            start: self.group_transforms(i),
             start_mouse: None,
             mouse: None,
             depth: 0.0,
@@ -965,8 +1614,13 @@ impl Viewer {
         let Some(pose) = &self.pose else { return };
         let t = self.pose_transform(pose);
         let i = pose.entity;
-        if let Some(e) = self.entities.get_mut(i) {
-            e.transform = t;
+        // Always from the starting placement, so float error cannot build up.
+        let start = pose.start.clone();
+        for (name, at) in &start {
+            self.place_named(name, *at);
+        }
+        for (j, to) in links::moved(&self.entities, i, t) {
+            self.place(j, to);
         }
         self.dirty = true;
         cx.notify();
@@ -974,9 +1628,7 @@ impl Viewer {
 
     fn confirm_pose(&mut self, cx: &mut Context<Self>) {
         if let Some(pose) = self.pose.take() {
-            if self.entities.get(pose.entity).is_some_and(|e| e.transform != pose.start_transform) {
-                self.push_undo(pose.entity, pose.start_transform);
-            }
+            self.record_move(pose.start);
             cx.emit(ViewerEvent::SceneChanged);
             cx.notify();
         }
@@ -984,12 +1636,241 @@ impl Viewer {
 
     fn cancel_pose(&mut self, cx: &mut Context<Self>) {
         if let Some(pose) = self.pose.take() {
-            if let Some(e) = self.entities.get_mut(pose.entity) {
-                e.transform = pose.start_transform;
+            for (name, at) in &pose.start {
+                self.place_named(name, *at);
             }
             self.dirty = true;
             cx.notify();
         }
+    }
+
+    // ------------------------------------------------------------- twisting
+
+    /// What a click in the viewport is for while building. Clears any
+    /// measurement in progress, since both read the same clicks.
+    pub fn set_build_mode(&mut self, mode: Option<BuildMode>, cx: &mut Context<Self>) {
+        self.cancel_twist(cx);
+        self.build = mode;
+        self.pending.clear();
+        if mode.is_some() {
+            self.measure = None;
+        }
+        cx.notify();
+    }
+
+    pub fn build_mode(&self) -> Option<BuildMode> {
+        self.build
+    }
+
+    /// Start turning the bond between two bonded atoms of one entity.
+    ///
+    /// Refuses, with something a chemist can act on, when the bond is not one
+    /// that turns.
+    pub fn start_twist(&mut self, index: usize, a: u32, b: u32, cx: &mut Context<Self>) -> Result<(), String> {
+        let e = self.entities.get(index).ok_or("that object is not in the scene")?;
+        let (s, name, transform) = (e.structure.clone(), e.name.clone(), e.transform);
+        if s.atoms.len() > torsion::MAX_ATOMS {
+            return Err(format!(
+                "{name} has {} atoms: turning a bond redraws the whole object each time the mouse moves, so split the ligand out first",
+                s.atoms.len()
+            ));
+        }
+        let rotatable = molecule::topology::rotatable_bonds(&s);
+        let found = rotatable.iter().find(|r| {
+            (r.fixed == a && r.moving == b) || (r.fixed == b && r.moving == a)
+        });
+        let bond = match found {
+            Some(r) => {
+                // Turn the side the user's second click was on, so the atom
+                // they pointed at is the one that swings.
+                let mut r = r.clone();
+                if r.fixed == b {
+                    let side = molecule::topology::moving_side(&s, b, a).unwrap_or_default();
+                    r = molecule::topology::Rotatable { fixed: b, moving: a, side, ..r };
+                }
+                r
+            }
+            None => {
+                let bonded = s.bonds.iter().any(|x| (x.a == a && x.b == b) || (x.a == b && x.b == a));
+                if !bonded {
+                    return Err(format!(
+                        "{} and {} are not bonded, so there is no bond between them to turn",
+                        s.describe_atom(a as usize),
+                        s.describe_atom(b as usize)
+                    ));
+                }
+                let ring = molecule::topology::ring_bonds(&s);
+                let in_ring = s
+                    .bonds
+                    .iter()
+                    .position(|x| (x.a == a && x.b == b) || (x.a == b && x.b == a))
+                    .is_some_and(|i| ring.get(i).copied().unwrap_or(false));
+                return Err(if in_ring {
+                    "that bond is in a ring, and a ring does not turn".to_string()
+                } else {
+                    "that bond does not turn: it is double, or one end carries nothing but hydrogens".to_string()
+                });
+            }
+        };
+
+        self.cancel_pose(cx);
+        self.drag = None;
+        self.pending.clear();
+        let start: Vec<Vec3> = s.atoms.iter().map(|x| x.position).collect();
+        let pivot = start[bond.fixed as usize];
+        let others = self
+            .entities
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != index)
+            .map(|(j, o)| (j, o.structure.as_ref(), o.transform, o.visible));
+        let (near, near_origin) = torsion::gather(others, &bond.side, &start, pivot, transform, torsion::REACH);
+        let start_angle = bond.angle(&start);
+        drop(s);
+        self.torsion = Some(Torsion {
+            entity: index,
+            bond,
+            start,
+            start_angle,
+            start_mouse: None,
+            mouse: None,
+            steps: 0,
+            snap: false,
+            near,
+            near_origin,
+            feedback: torsion::Feedback::default(),
+        });
+        self.update_twist(cx);
+        Ok(())
+    }
+
+    /// Recompute the twisted coordinates from the snapshot, never from the
+    /// last frame, so a long drag cannot accumulate error.
+    fn update_twist(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = &self.torsion else { return };
+        let (index, positions) = (t.entity, t.positions());
+        let transform = self.entities[index].transform;
+        let feedback = {
+            let t = self.torsion.as_ref().unwrap();
+            torsion::feedback(
+                &self.entities[index].structure,
+                &positions,
+                transform,
+                &t.bond.side,
+                &t.near,
+            )
+        };
+        // The surface is not rebuilt while dragging: it is set once on commit.
+        self.edit_structure(
+            index,
+            false,
+            |s| {
+                for (atom, p) in s.atoms.iter_mut().zip(&positions) {
+                    atom.position = *p;
+                }
+            },
+            cx,
+        );
+        if let Some(t) = &mut self.torsion {
+            t.feedback = feedback;
+        }
+        cx.notify();
+    }
+
+    /// Keep the new angle, and make it undoable.
+    fn confirm_twist(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = self.torsion.take() else { return };
+        let index = t.entity;
+        let after: Vec<Vec3> = self.entities[index].structure.atoms.iter().map(|a| a.position).collect();
+        if after != t.start {
+            let entity = self.entities[index].name.clone();
+            self.history.push(Edit::Twisted { entity, before: t.start, after });
+            self.undone.clear();
+        }
+        // Now that the drag is over, the surface can be rebuilt once.
+        self.edit_structure(index, true, |_| (), cx);
+        cx.emit(ViewerEvent::StructureEdited(index));
+        cx.emit(ViewerEvent::SceneChanged);
+        cx.notify();
+    }
+
+    fn cancel_twist(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = self.torsion.take() else { return };
+        let start = t.start;
+        self.edit_structure(
+            t.entity,
+            true,
+            |s| {
+                for (atom, p) in s.atoms.iter_mut().zip(&start) {
+                    atom.position = *p;
+                }
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Turn the other side of the bond instead, keeping the current angle.
+    fn flip_twist(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = &self.torsion else { return };
+        let (index, a, b) = (t.entity, t.bond.fixed, t.bond.moving);
+        let (steps, snap) = (t.steps, t.snap);
+        self.cancel_twist(cx);
+        if self.start_twist(index, b, a, cx).is_ok()
+            && let Some(t) = &mut self.torsion
+        {
+            t.steps = steps;
+            t.snap = snap;
+            self.update_twist(cx);
+        }
+    }
+
+    pub fn is_twisting(&self) -> bool {
+        self.torsion.is_some()
+    }
+
+    /// The angle and fit of the twist in progress, for the Build panel.
+    pub fn twist_state(&self) -> Option<(f32, &torsion::Feedback)> {
+        let t = self.torsion.as_ref()?;
+        Some((t.angle(), &t.feedback))
+    }
+
+    fn twist_badge(&self) -> Option<String> {
+        let t = self.torsion.as_ref()?;
+        let e = self.entities.get(t.entity)?;
+        let bond = format!(
+            "{}-{}",
+            e.structure.atoms[t.bond.fixed as usize].name,
+            e.structure.atoms[t.bond.moving as usize].name
+        );
+        Some(format!(
+            "TWIST {bond} · {:.1}° · {}{}{}",
+            t.angle(),
+            t.feedback.summary(),
+            match self.worst_contact(t) {
+                Some(what) => format!(" · worst {what}"),
+                None => String::new(),
+            },
+            if t.snap { " · snapping" } else { "" }
+        ))
+    }
+
+    /// The atoms of the worst overlap, named for a chemist: which atom of the
+    /// ligand, and which residue of the protein it is pressing into.
+    fn worst_contact(&self, t: &Torsion) -> Option<String> {
+        let (overlap, moving, site) = t.feedback.worst?;
+        let mine = self.entities.get(t.entity)?;
+        let (other, atom) = *t.near_origin.get(site)?;
+        let theirs = self.entities.get(other)?;
+        Some(format!(
+            "{} into {} by {overlap:.2} Å",
+            mine.structure.atoms.get(moving)?.name,
+            theirs.structure.describe_atom(atom),
+            ))
+    }
+
+    pub fn is_posing(&self) -> bool {
+        self.pose.is_some()
     }
 
     fn pose_badge(&self) -> Option<String> {
@@ -1110,7 +1991,7 @@ impl Viewer {
                 center = drag.center0 + (p - drag.anchor_point);
             }
         }
-        if let Some(Annotation::DockBox { center: c, size: s }) =
+        if let Some(Annotation::DockBox { center: c, size: s, .. }) =
             self.annotations.iter_mut().rev().find(|a| matches!(a, Annotation::DockBox { .. }))
         {
             *c = center.to_array();
@@ -1133,6 +2014,34 @@ impl Viewer {
             items.push(("Centre the view here".into(), MenuAction::CenterHere));
             items.push((format!("Docking box ({DEFAULT_BOX:.0} Å) around this atom"), MenuAction::BoxHere));
             items.push(("Toggle volume surface of this entity".into(), MenuAction::ToggleVolume));
+            // Building: offered only where it would actually work, so the menu
+            // does not advertise something that will be refused.
+            if let Some((entity, atom)) = hit
+                && let Some(e) = self.entities.get(entity)
+                && e.structure.atoms.len() <= torsion::MAX_ATOMS
+            {
+                let s = &e.structure;
+                if s.atoms[atom].element == molecule::Element::H {
+                    items.push(("Grow a fragment from this hydrogen".into(), MenuAction::GrowHere));
+                }
+                // Every bond at this atom that can be turned, named by the
+                // atom at the far end: one click instead of two.
+                for bond in molecule::topology::rotatable_bonds(s) {
+                    let far = if bond.fixed as usize == atom {
+                        Some(bond.moving)
+                    } else if bond.moving as usize == atom {
+                        Some(bond.fixed)
+                    } else {
+                        None
+                    };
+                    if let Some(far) = far {
+                        items.push((
+                            format!("Turn the bond to {}", s.atoms[far as usize].name),
+                            MenuAction::TurnBond(atom as u32, far),
+                        ));
+                    }
+                }
+            }
         } else {
             items.push(("Place docking box on an atom…".into(), MenuAction::PlaceBox));
         }
@@ -1194,6 +2103,23 @@ impl Viewer {
                     }
                 }
             }
+            MenuAction::GrowHere => {
+                if let Some((entity, atom)) = hit {
+                    self.active = Some(entity);
+                    self.build = None;
+                    cx.emit(ViewerEvent::BuildPicked(entity, atom));
+                }
+            }
+            // The clicked atom is held still and the far side swings, which is
+            // what someone pointing at an atom expects.
+            MenuAction::TurnBond(near, far) => {
+                if let Some((entity, _)) = hit {
+                    self.active = Some(entity);
+                    if let Err(why) = self.start_twist(entity, near, far, cx) {
+                        self.error = Some(why);
+                    }
+                }
+            }
             MenuAction::SelectResidue => {
                 if let Some((entity, atom)) = hit {
                     let s = &self.entities[entity].structure;
@@ -1227,6 +2153,11 @@ impl Viewer {
         cx.notify();
     }
 
+    fn toggle_build(&mut self, mode: BuildMode, cx: &mut Context<Self>) {
+        let next = if self.build == Some(mode) { None } else { Some(mode) };
+        self.set_build_mode(next, cx);
+    }
+
     fn toggle_measure(&mut self, mode: MeasureMode, cx: &mut Context<Self>) {
         let next = if self.measure == Some(mode) { None } else { Some(mode) };
         self.set_measure_mode(next, cx);
@@ -1245,11 +2176,16 @@ impl Viewer {
             return;
         }
         match key {
+            "t" if self.torsion.is_some() => self.confirm_twist(cx),
+            "t" => self.toggle_build(BuildMode::Twist, cx),
+            "b" => self.toggle_build(BuildMode::Attach, cx),
+            "f" if self.torsion.is_some() => self.flip_twist(cx),
             "g" => self.start_pose(PoseMode::Grab, cx),
             "r" => self.start_pose(PoseMode::Rotate, cx),
             "x" if self.pose.is_some() => self.set_pose_axis(Axis::X, cx),
             "y" if self.pose.is_some() => self.set_pose_axis(Axis::Y, cx),
             "z" if self.pose.is_some() => self.set_pose_axis(Axis::Z, cx),
+            "enter" if self.torsion.is_some() => self.confirm_twist(cx),
             "enter" => self.confirm_pose(cx),
             "escape" if self.menu.is_some() => {
                 self.menu = None;
@@ -1260,11 +2196,17 @@ impl Viewer {
                 self.pending.clear();
                 cx.notify();
             }
+            "escape" if self.torsion.is_some() => self.cancel_twist(cx),
+            "escape" if self.build.is_some() => self.set_build_mode(None, cx),
             "escape" if self.pose.is_none() && self.measure.is_some() => self.set_measure_mode(None, cx),
             "escape" => self.cancel_pose(cx),
             "m" => self.toggle_measure(MeasureMode::Distance, cx),
             "a" => self.toggle_measure(MeasureMode::Angle, cx),
             "d" => self.toggle_measure(MeasureMode::Dihedral, cx),
+            "up" if self.marked.is_some() => cx.emit(ViewerEvent::StepResult(-1)),
+            "down" if self.marked.is_some() => cx.emit(ViewerEvent::StepResult(1)),
+            "?" => cx.emit(ViewerEvent::ToggleHelp),
+            "/" if m.shift => cx.emit(ViewerEvent::ToggleHelp),
             "space" => self.toggle_playback(cx),
             "home" => self.reset_view(cx),
             _ => {}
@@ -1392,6 +2334,15 @@ impl Viewer {
         {
             return;
         }
+        if self.torsion.is_some() {
+            // The click that commits must not also be read as a selection.
+            self.swallow_up = true;
+            match event.button {
+                MouseButton::Left => self.confirm_twist(cx),
+                _ => self.cancel_twist(cx),
+            }
+            return;
+        }
         if self.pose.is_some() {
             match event.button {
                 MouseButton::Left => self.confirm_pose(cx),
@@ -1406,7 +2357,16 @@ impl Viewer {
         });
     }
 
-    fn mouse_move(&mut self, event: &MouseMoveEvent, scale: f32, cx: &mut Context<Self>) {
+    fn mouse_move(&mut self, event: &MouseMoveEvent, hovered: bool, scale: f32, cx: &mut Context<Self>) {
+        if let Some(t) = &mut self.torsion {
+            if t.start_mouse.is_none() {
+                t.start_mouse = Some(event.position);
+            }
+            t.mouse = Some(event.position);
+            t.snap = event.modifiers.shift;
+            self.update_twist(cx);
+            return;
+        }
         if self.box_drag.is_some() {
             self.drag_box(event.position, cx);
             return;
@@ -1442,7 +2402,7 @@ impl Viewer {
             self.hover = None;
             self.dirty = true;
             cx.notify();
-        } else if self.viewport.contains(&event.position) {
+        } else if hovered {
             let hover = self.pick_at(event.position, scale).map(|(e, a)| (e, a, event.position));
             if hover.is_some() || self.hover.is_some() {
                 self.hover = hover;
@@ -1481,6 +2441,30 @@ impl Viewer {
                 }
                 return;
             }
+            if let Some(mode) = self.build {
+                if let Some((entity, atom)) = picked {
+                    let name = self.entities[entity].name.clone();
+                    // All the picks of one bond must be on the same object.
+                    if self.pending.first().is_some_and(|p| p.entity != name) {
+                        self.pending.clear();
+                    }
+                    self.pending.push(AtomRef { entity: name, atom });
+                    if self.pending.len() >= mode.atoms() {
+                        let picks: Vec<usize> = self.pending.iter().map(|p| p.atom).collect();
+                        self.pending.clear();
+                        match mode {
+                            BuildMode::Attach => cx.emit(ViewerEvent::BuildPicked(entity, picks[0])),
+                            BuildMode::Twist => {
+                                if let Err(why) = self.start_twist(entity, picks[0] as u32, picks[1] as u32, cx) {
+                                    self.error = Some(why);
+                                }
+                            }
+                        }
+                    }
+                    cx.notify();
+                }
+                return;
+            }
             if let Some(mode) = self.measure {
                 if let Some((entity, atom)) = picked {
                     let name = self.entities[entity].name.clone();
@@ -1514,6 +2498,11 @@ impl Viewer {
 
     fn scroll(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
         let dy = f32::from(event.delta.pixel_delta(px(20.0)).y);
+        if let Some(t) = &mut self.torsion {
+            t.steps += if dy > 0.0 { 1 } else { -1 };
+            self.update_twist(cx);
+            return;
+        }
         if let Some(pose) = &mut self.pose {
             pose.depth -= dy * 0.02;
             self.update_pose(cx);
@@ -1535,20 +2524,24 @@ impl Render for Viewer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         let viewport = canvas(
-            |_, _, _| {},
-            move |bounds, (), window, cx| {
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, cx| {
                 entity.update(cx, |this, _| this.paint_viewport(bounds, window));
                 let scale = window.scale_factor();
                 let e = entity.clone();
+                let over = hitbox.clone();
                 window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Bubble && bounds.contains(&event.position) {
+                    if phase == DispatchPhase::Bubble && over.is_hovered(window) {
                         e.update(cx, |this, cx| this.mouse_down(event, window, cx));
                     }
                 });
                 let e = entity.clone();
-                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                let over = hitbox.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    // Drags carry on outside the viewport; hovering does not.
                     if phase == DispatchPhase::Bubble {
-                        e.update(cx, |this, cx| this.mouse_move(event, scale, cx));
+                        let hovered = over.is_hovered(window);
+                        e.update(cx, |this, cx| this.mouse_move(event, hovered, scale, cx));
                     }
                 });
                 let e = entity.clone();
@@ -1558,8 +2551,9 @@ impl Render for Viewer {
                     }
                 });
                 let e = entity.clone();
-                window.on_mouse_event(move |event: &ScrollWheelEvent, phase, _, cx| {
-                    if phase == DispatchPhase::Bubble && bounds.contains(&event.position) {
+                let over = hitbox.clone();
+                window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && over.is_hovered(window) {
                         e.update(cx, |this, cx| this.scroll(event, cx));
                     }
                 });
@@ -1589,7 +2583,7 @@ impl Render for Viewer {
         let (vw, vh) = (f32::from(self.viewport.size.width), f32::from(self.viewport.size.height));
         let unit = if vh > 1.0 { 2.0 * self.camera.distance * (self.camera.fov_y * 0.5).tan() / vh } else { 0.05 };
         let edit_box = self.pose.is_none() && self.measure.is_none() && !self.placing_box;
-        let (overlay, anchors) =
+        let (overlay, mut anchors) =
             annotations::shapes(&self.entities, &self.annotations, &self.annotation_hidden, &self.pending, unit, edit_box);
         let fingerprint = {
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1610,6 +2604,7 @@ impl Render for Viewer {
             self.overlay_next = Some(overlay);
             self.dirty = true;
         }
+        anchors.extend(self.mark_label());
         let labels: Vec<_> = if vw > 1.0 && vh > 1.0 {
             let projector = annotations::Projector {
                 matrix: self.camera.projection(vw / vh) * self.camera.view(),
@@ -1715,7 +2710,10 @@ impl Render for Viewer {
                 )
         });
 
-        let badge = self.pose_badge().map(|text| {
+        // A twist shows its angle and fit where a pose shows its offset, and
+        // the border turns red when the branch is somewhere it cannot be.
+        let clear = self.torsion.as_ref().is_none_or(|t| t.feedback.is_clear());
+        let badge = self.twist_badge().or_else(|| self.pose_badge()).map(|text| {
             div()
                 .absolute()
                 .bottom_3()
@@ -1728,9 +2726,9 @@ impl Render for Viewer {
                         .px_3()
                         .py_1()
                         .rounded_md()
-                        .bg(rgb(0x2b3a57))
+                        .bg(if clear { rgb(0x2b3a57) } else { rgb(0x4a2b2b) })
                         .border_1()
-                        .border_color(rgb(0x4c8bf5))
+                        .border_color(if clear { rgb(0x4c8bf5) } else { rgb(0xf5564c) })
                         .text_sm()
                         .text_color(rgb(0xe8eefc))
                         .child(text),
@@ -1761,7 +2759,7 @@ impl Render for Viewer {
                         .items_center()
                         .justify_center()
                         .text_color(rgb(0x7d818c))
-                        .child("Open a project, then add a structure — or ask the assistant to fetch one from the PDB"),
+                        .child("“+ Add molecule…” (left panel) takes SMILES or a file. You can also drop a file here, or ask the assistant to fetch from the PDB"),
                 )
             })
             .when_some(self.error.clone(), |el, error| {

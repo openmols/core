@@ -25,4 +25,5 @@ serde_json.workspace = true
 futures = "0.3"
 ureq = "3"
 jobs.workspace = true
+sources.workspace = true
 keyring = { version = "3", features = ["windows-native", "apple-native", "linux-native"] }

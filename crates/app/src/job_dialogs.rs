@@ -314,7 +314,7 @@ impl JobDialog {
                             .flex()
                             .gap_1()
                             .child({
-                                let b = Button::new(("job-receptor", i)).label("receptor").xsmall().on_click(
+                                let b = Button::new(("job-receptor", i)).tooltip("Use this object as the receptor").label("receptor").xsmall().on_click(
                                     cx.listener(move |_, _, _, cx| {
                                         let n = name_r.clone();
                                         ws_r.update(cx, |ws, cx| {
@@ -331,7 +331,7 @@ impl JobDialog {
                                 if role == Some("receptor") { b.primary() } else { b }
                             })
                             .child({
-                                let b = Button::new(("job-ligand", i)).label("ligand").xsmall().on_click(
+                                let b = Button::new(("job-ligand", i)).tooltip("Use this object as the ligand").label("ligand").xsmall().on_click(
                                     cx.listener(move |_, _, _, cx| {
                                         let n = name_l.clone();
                                         ws_l.update(cx, |ws, cx| {
@@ -392,7 +392,7 @@ impl Render for JobDialog {
             JobKind::AutoDock => {
                 let mut engines = div().flex().gap_1();
                 for e in [Engine::Vina, Engine::AutoDock4] {
-                    let b = Button::new(SharedString::from(format!("ad-engine-{}", e.label())))
+                    let b = Button::new(SharedString::from(format!("ad-engine-{}", e.label()))).tooltip("Docking engine to use")
                         .label(e.label())
                         .xsmall()
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -433,7 +433,7 @@ impl Render for JobDialog {
                     let usable = Warhead::for_residue(&name);
                     let mut warheads = div().flex().flex_wrap().gap_1();
                     for w in usable.iter().copied() {
-                        let b = Button::new(SharedString::from(format!("ad-warhead-{}", w.key())))
+                        let b = Button::new(SharedString::from(format!("ad-warhead-{}", w.key()))).tooltip("The reactive group of your ligand that bonds to the residue")
                             .label(w.label())
                             .xsmall()
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -518,13 +518,13 @@ impl Render for JobDialog {
                 .justify_end()
                 .gap_2()
                 .child(
-                    Button::new("job-cancel")
+                    Button::new("job-cancel").tooltip("Close without running")
                         .label("Cancel")
                         .small()
                         .on_click(|_, window, cx| window.close_dialog(cx)),
                 )
                 .child(
-                    Button::new("job-run")
+                    Button::new("job-run").tooltip("Start the job; progress shows in the Jobs tab")
                         .label("Run")
                         .small()
                         .primary()

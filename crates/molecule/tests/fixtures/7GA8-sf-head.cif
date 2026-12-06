@@ -1,0 +1,68 @@
+data_r7ga8sf
+# 
+_audit.revision_id     1_0 
+_audit.creation_date   2024-09-04 
+_audit.update_record   "Initial release" 
+# 
+_cell.entry_id      7ga8 
+_cell.length_a      60.829 
+_cell.length_b      60.829 
+_cell.length_c      35.527 
+_cell.angle_alpha   90.000 
+_cell.angle_beta    90.000 
+_cell.angle_gamma   90.000 
+# 
+_diffrn.id                  1 
+_diffrn.crystal_id          1 
+_diffrn.ambient_temp        ? 
+_diffrn.crystal_treatment   ? 
+_diffrn.details             "data from final refinement with ligand, final.mtz" 
+# 
+_diffrn_radiation_wavelength.id           1 
+_diffrn_radiation_wavelength.wavelength   0.9212 
+# 
+_entry.id   7ga8 
+# 
+_exptl_crystal.id   1 
+# 
+_reflns_scale.group_code   1 
+# 
+_symmetry.entry_id               7ga8 
+_symmetry.space_group_name_H-M   "P 43" 
+_symmetry.Int_Tables_number      78 
+# 
+loop_
+_refln.crystal_id 
+_refln.wavelength_id 
+_refln.scale_group_code 
+_refln.index_h 
+_refln.index_k 
+_refln.index_l 
+_refln.status 
+_refln.F_meas_au 
+_refln.F_meas_sigma_au 
+_refln.F_calc_au 
+_refln.phase_calc 
+_refln.pdbx_FWT 
+_refln.pdbx_PHWT 
+_refln.pdbx_DELFWT 
+_refln.pdbx_DELPHWT 
+_refln.fom 
+1 1 1 0  0  4  o 1.92   0.90 592.80  177.60 529.13 2.02   1058.41 2.02   0.04 
+1 1 1 0  0  8  o ?      ?    519.15  347.52 514.97 358.67 0.00    0.00   0.00 
+1 1 1 0  0  12 o ?      ?    84.47   62.90  81.78  61.89  0.00    0.00   0.00 
+1 1 1 0  0  16 o ?      ?    72.48   278.27 61.46  278.31 0.00    0.00   0.00 
+1 1 1 0  1  0  o ?      ?    3262.82 180.00 36.97  360.00 0.00    0.00   0.00 
+1 1 1 0  1  1  o 1.83   0.84 4014.44 354.02 95.89  264.13 191.88  264.13 0.03 
+1 1 1 0  1  2  o 3.12   1.08 807.09  305.13 182.27 100.31 365.09  100.31 0.09 
+1 1 1 0  1  3  o 3.99   1.01 101.31  312.44 211.38 297.75 423.81  297.75 0.13 
+1 1 1 0  1  4  o 3.80   0.96 314.13  26.92  272.96 222.00 547.17  222.00 0.17 
+1 1 1 0  1  5  o 7.42   1.87 232.48  211.92 165.73 37.49  334.47  37.49  0.20 
+1 1 1 0  1  6  o 10.93  0.89 38.96   50.65  31.29  198.17 63.90   198.17 0.06 
+1 1 1 0  1  7  o 99.39  1.26 56.76   80.78  68.74  87.59  27.49   267.59 0.83 
+1 1 1 0  1  8  f 19.24  1.26 229.55  228.62 252.78 216.24 0.00    0.00   0.00 
+1 1 1 0  1  9  o 185.67 1.42 237.94  331.98 151.13 327.28 55.45   147.28 0.96 
+1 1 1 0  1  10 o 13.58  2.62 55.90   156.01 34.78  349.73 72.65   349.73 0.11 
+1 1 1 0  1  11 o ?      ?    123.66  206.35 115.50 206.10 0.00    0.00   0.00 
+1 1 1 0  1  12 o ?      ?    15.27   51.73  16.80  47.75  0.00    0.00   0.00 
+1 1 1 0  1  13 o ?      ?   

@@ -1,14 +1,17 @@
 //! Window layout: projects/scene drawer (left), viewport (centre), assistant
 //! drawer (right). Owns the open project and the user config.
 
+use crate::action_bar::BarMenu;
 use crate::chat::ChatPanel;
 use crate::config::{Config, LeftTab};
-use crate::jobs_ui::{CavityResults, DockSetup, DockingResults, EnsemblePockets};
+use crate::links;
+use crate::network_view::{NetworkEvent, NetworkView, Selection};
+use crate::jobs_ui::{CavityResults, DockSetup, DockingResults, EnsemblePockets, ResultRef};
 use crate::tools;
 use crate::viewer::{EntityState, ViewState, Viewer, ViewerEvent};
 use anyhow::{Context as _, Result};
 use gpui::{
-    AppContext, ClickEvent, Context, Entity, ExternalPaths, Focusable, FontWeight, Hsla, IntoElement, ParentElement,
+    AppContext, ClickEvent, Context, Entity, ExternalPaths, FontWeight, Hsla, IntoElement, ParentElement,
     PathPromptOptions, Render, SharedString, Styled, Subscription, Window, div, prelude::*, px, rgb,
 };
 use gpui_component::{
@@ -18,7 +21,6 @@ use gpui_component::{
     resizable::{ResizableState, h_resizable, resizable_panel},
 };
 use molecule::Structure;
-use molecule::align::AlignOptions;
 use project::{Id, Project, ViewEntry};
 use render::{Coloring, Component, Representation, Target};
 use std::collections::HashMap;
@@ -33,23 +35,49 @@ const SIDE_MAX: f32 = 720.0;
 pub struct Workspace {
     pub viewer: Entity<Viewer>,
     pub chat: Entity<ChatPanel>,
+    /// The Network tab: STRING interaction networks.
+    pub(crate) network: Entity<NetworkView>,
+    /// The centre shows the Network tab instead of the 3D view.
+    pub(crate) centre_network: bool,
     pub project: Option<Project>,
     pub config: Config,
     new_project_name: Entity<InputState>,
     /// Editable pocket filter rules, one per line.
     pub(crate) pocket_filter: Entity<InputState>,
+    /// The hydrogen a fragment will replace: `(entity, atom)`.
+    pub(crate) build_hydrogen: Option<(usize, usize)>,
+    /// Search box for the fragment library.
+    pub(crate) fragment_search: Entity<InputState>,
     /// Filter text waiting to be shown in that editor. Setting an input
     /// needs a Window, which only the render pass has.
     pub(crate) pending_filter_text: Option<String>,
     left_open: bool,
     right_open: bool,
+    /// The list open above the action bar.
+    pub(crate) bar_menu: Option<BarMenu>,
+    pub(crate) help_open: bool,
+    /// The structure whose row asks "Remove?".
+    pub(crate) confirm_remove: Option<Id>,
+    /// Tools are being run from a script (`OPENMOLS_TOOL_SCRIPT`): nobody is
+    /// there to answer a question, so anything that would ask is refused.
+    pub(crate) unattended: bool,
     pub(crate) status: Option<String>,
     /// `docker version` result (checked once at startup).
     pub(crate) docker: Option<Result<String, String>>,
+    /// CPUs and memory (MB) Docker gives its containers.
+    pub(crate) docker_resources: Option<(u32, u32)>,
+    /// The assistant asked for the docking dialog to be opened prefilled.
+    pub(crate) dock_request: Option<crate::dock_proteins::DockRequest>,
+    /// Docking waiting for its rigid search to finish, by FRODOCK job.
+    pub(crate) hybrid: HashMap<Id, crate::dock_proteins::DockPlan>,
+    /// The plan whose FRODOCK stage is about to be created.
+    pub(crate) next_plan: Option<crate::dock_proteins::DockPlan>,
     /// Running jobs → container name (for cancellation).
     pub(crate) running: HashMap<Id, String>,
     pub(crate) cavities: Option<CavityResults>,
     pub(crate) docking: Option<DockingResults>,
+    /// The result row marked on the 3D view.
+    pub(crate) shown: Option<ResultRef>,
     /// Volume/surface figures of the last Measure run.
     pub(crate) metrics: Option<Vec<(String, String)>>,
     pub(crate) metrics_busy: bool,
@@ -156,9 +184,11 @@ fn list_row(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, acti
 impl Workspace {
     pub fn new(initial: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let viewer = cx.new(Viewer::new);
+        let network = cx.new(|_| NetworkView::new());
         let weak = cx.entity().downgrade();
         let chat = cx.new(|cx| ChatPanel::new(weak, window, cx));
         let new_project_name = cx.new(|cx| InputState::new(window, cx).placeholder("New project name"));
+        let fragment_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search fragments"));
         let pocket_filter = cx.new(|cx| {
             InputState::new(window, cx)
                 .multi_line(true)
@@ -168,11 +198,25 @@ hydropathy <= 0
 overlap 0.6")
         });
         let subscriptions = vec![
+            // Typing in the fragment search redraws the Build tab.
+            cx.subscribe(&fragment_search, |_, _, _: &InputEvent, cx| cx.notify()),
             cx.subscribe(&viewer, |this, _, event: &ViewerEvent, cx| {
-                if let ViewerEvent::Picked(pick) = event {
-                    this.status = pick.map(|(e, a)| this.viewer.read(cx).describe(e, a));
+                match event {
+                    ViewerEvent::Picked(pick) => {
+                        this.bar_menu = None;
+                        this.status = pick.map(|(e, a)| this.viewer.read(cx).describe(e, a));
+                    }
+                    ViewerEvent::StepResult(by) => this.step_result(*by, cx),
+                    ViewerEvent::ToggleHelp => this.help_open = !this.help_open,
+                    ViewerEvent::SceneChanged => {}
+                    ViewerEvent::BuildPicked(entity, atom) => this.build_picked(*entity, *atom, cx),
+                    ViewerEvent::StructureEdited(entity) => this.structure_edited(*entity, cx),
                 }
                 cx.notify();
+            }),
+            cx.subscribe(&network, |this, _, event: &NetworkEvent, cx| match event {
+                NetworkEvent::LoadPartner(id, name) => this.load_partner_from_view(*id, name.clone(), cx),
+                NetworkEvent::Open(id) => this.show_network(*id, None, cx),
             }),
             cx.subscribe_in(&new_project_name, window, |this, _, event: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
@@ -183,18 +227,31 @@ overlap 0.6")
         let mut this = Self {
             viewer,
             chat,
+            network,
+            centre_network: false,
             project: None,
             config: Config::load(),
             new_project_name,
             pocket_filter,
+            build_hydrogen: None,
+            fragment_search,
             pending_filter_text: None,
             left_open: true,
             right_open: true,
+            bar_menu: None,
+            help_open: false,
+            confirm_remove: None,
+            unattended: false,
             status: None,
             docker: None,
+            docker_resources: None,
+            dock_request: None,
+            hybrid: HashMap::new(),
+            next_plan: None,
             running: HashMap::new(),
             cavities: None,
             docking: None,
+            shown: None,
             metrics: None,
             metrics_busy: false,
             ensemble: None,
@@ -223,6 +280,33 @@ overlap 0.6")
                     this.open_project(last, cx);
                 }
             }
+        }
+        // Developer hook: put the project's structures in the scene and open the
+        // docking dialog, to smoke-test it in the real app (it opens during render).
+        if std::env::var_os("OPENMOLS_OPEN_DOCK").is_some() {
+            let ids: Vec<Id> = this
+                .project
+                .as_ref()
+                .and_then(|p| p.structures().ok())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| s.source.as_deref().and_then(crate::links::result_job).is_none())
+                .map(|s| s.id)
+                .take(4)
+                .collect();
+            for id in ids {
+                let loaded = this.viewer.read(cx).entities().iter().any(|e| e.structure_id == Some(id));
+                if !loaded {
+                    let _ = this.add_structure_to_scene(id, cx);
+                }
+            }
+            this.dock_request = Some(Default::default());
+        }
+        // Developer hook: run scripted tool calls (see tool_script.rs).
+        if let Some(script) = std::env::var_os("OPENMOLS_TOOL_SCRIPT") {
+            let log = std::env::var("OPENMOLS_TOOL_LOG").unwrap_or_else(|_| "tool-log.jsonl".into());
+            let quit = std::env::var_os("OPENMOLS_TOOL_EXIT").is_some();
+            this.run_tool_script(script.to_string_lossy().into_owned(), log, quit, cx);
         }
         // Developer hook: send a prompt on startup (scripted demos / smoke tests).
         // Deferred so the chat can read the fully constructed workspace.
@@ -253,10 +337,14 @@ overlap 0.6")
         let first = project.structures().ok().and_then(|s| s.first().map(|e| e.id));
         self.project = Some(project);
         self.running.clear();
+        self.shown = None;
         self.restore_cavity_results();
         self.restore_docking_results();
         self.restore_ensemble_results(cx);
         self.viewer.update(cx, |v, cx| v.clear(cx));
+        self.centre_network = false;
+        self.network.update(cx, |n, cx| n.clear(cx));
+        self.refresh_networks(cx);
         if let Some(id) = first {
             self.load_structure(id, cx).ok();
         }
@@ -276,6 +364,37 @@ overlap 0.6")
             .unwrap_or_default();
         self.chat
             .update(cx, |c, cx| c.show_conversation(conversation, messages, cx));
+        cx.notify();
+    }
+
+    // -------------------------------------------------------------- networks
+
+    /// Tell the Network tab which networks the project holds.
+    pub(crate) fn refresh_networks(&mut self, cx: &mut Context<Self>) {
+        let list: Vec<(Id, String)> = self
+            .project
+            .as_ref()
+            .and_then(|p| p.networks().ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|n| (n.id, n.title))
+            .collect();
+        self.network.update(cx, |v, cx| v.set_networks(list, cx));
+    }
+
+    /// Show a stored network in the Network tab and bring the tab forward.
+    pub(crate) fn show_network(&mut self, id: Id, selection: Option<Selection>, cx: &mut Context<Self>) {
+        self.refresh_networks(cx);
+        let Some(entry) = self.project.as_ref().and_then(|p| p.network(id).ok().flatten()) else {
+            return;
+        };
+        match serde_json::from_value::<sources::string::Network>(entry.data) {
+            Ok(net) => {
+                self.network.update(cx, |v, cx| v.show(entry.id, entry.title, net, selection, cx));
+                self.centre_network = true;
+            }
+            Err(e) => self.status = Some(format!("network {id} cannot be read: {e}")),
+        }
         cx.notify();
     }
 
@@ -328,6 +447,7 @@ overlap 0.6")
 
     fn close_project(&mut self, cx: &mut Context<Self>) {
         self.project = None;
+        self.shown = None;
         self.cavities = None;
         self.docking = None;
         self.ensemble = None;
@@ -337,6 +457,28 @@ overlap 0.6")
     }
 
     // ------------------------------------------------------------ structures
+
+    /// Take a structure out of the project: out of the scene (undoable there),
+    /// then its record and its file.
+    pub fn remove_structure(&mut self, id: Id, cx: &mut Context<Self>) -> Result<String> {
+        anyhow::ensure!(
+            !self.loading.contains_key(&id) && !self.load_queue.iter().any(|(q, _)| *q == id),
+            "it is still being read; remove it once it has loaded"
+        );
+        let project = self.project.as_ref().context("no project is open")?;
+        let entry = project.structure(id)?.with_context(|| format!("no structure with id {id}"))?;
+        self.viewer.update(cx, |v, cx| {
+            let shown: Vec<usize> = v.entities().iter().enumerate().filter(|(_, e)| e.structure_id == Some(id)).map(|(i, _)| i).collect();
+            for i in shown.into_iter().rev() {
+                v.remove_entity(i, cx);
+            }
+        });
+        let project = self.project.as_ref().context("no project is open")?;
+        project.remove_structure(id)?;
+        self.confirm_remove = None;
+        cx.notify();
+        Ok(format!("Removed {} from the project and deleted {}", entry.name, entry.file))
+    }
 
     pub(crate) fn read_structure(&self, id: Id) -> Result<Structure> {
         let project = self.project.as_ref().context("no project is open")?;
@@ -410,16 +552,21 @@ overlap 0.6")
                 match result {
                     Ok(Ok(structure)) => {
                         let (atoms, frames) = (structure.atoms.len(), structure.frame_count());
-                        ws.viewer.update(cx, |v, cx| {
+                        let flat = crate::add_molecule::flat_note(&structure);
+                        let added = ws.viewer.update(cx, |v, cx| {
                             if replace {
                                 v.set_structure(structure, Some(id), cx);
+                                None
                             } else {
-                                v.add_structure(structure, Some(id), cx);
+                                Some(v.add_structure(structure, Some(id), cx))
                             }
                         });
-                        ws.status = Some(match frames {
-                            1 => format!("{name}: {atoms} atoms"),
-                            n => format!("{name}: {atoms} atoms, {n} frames"),
+                        let note = added.and_then(|index| ws.link_result(index, id, cx));
+                        ws.status = note.or(flat).or_else(|| {
+                            Some(match frames {
+                                1 => format!("{name}: {atoms} atoms"),
+                                n => format!("{name}: {atoms} atoms, {n} frames"),
+                            })
                         });
                     }
                     Ok(Err(e)) => ws.status = Some(e),
@@ -445,12 +592,50 @@ overlap 0.6")
         Ok(())
     }
 
+    /// If the structure just added at `index` is a job's result and its
+    /// receptor is in the scene, put it on the receptor and let it follow.
+    /// Returns something worth telling the user, if anything.
+    pub(crate) fn link_result(&mut self, index: usize, structure: Id, cx: &mut Context<Self>) -> Option<String> {
+        let project = self.project.as_ref()?;
+        let source = project.structure(structure).ok().flatten()?.source?;
+        let job = project.job(links::result_job(&source)?).ok().flatten()?;
+        let origin = links::origin(job.id, &job.tool, &job.params)?;
+        let viewer = self.viewer.read(cx);
+        let receptor = viewer
+            .entities()
+            .iter()
+            .position(|e| e.name == origin.receptor)
+            .or_else(|| {
+                let wanted = origin.receptor_structure?;
+                viewer.entities().iter().position(|e| e.structure_id == Some(wanted))
+            })
+            .filter(|&r| r != index);
+        let Some(receptor) = receptor else {
+            return Some(format!(
+                "{} is not in the scene, so this result is not attached to anything. Add it, then use More ▾ → Attach to.",
+                origin.receptor
+            ));
+        };
+        let name = viewer.entities()[receptor].name.clone();
+        self.viewer.update(cx, |v, cx| v.attach_result(index, receptor, origin.home, cx));
+        origin.assumed.then(|| {
+            format!(
+                "Job #{} did not record where {name} was; the result is placed as if it had not been moved then.",
+                origin.job
+            )
+        })
+    }
+
     /// Add a project structure to the scene; returns its entity index.
     pub fn add_structure_to_scene(&mut self, id: Id, cx: &mut Context<Self>) -> Result<usize> {
         let structure = self.read_structure(id)?;
         let index = self
             .viewer
             .update(cx, |v, cx| v.add_structure(structure, Some(id), cx));
+        let flat = crate::add_molecule::flat_note(&self.viewer.read(cx).entities()[index].structure);
+        if let Some(note) = self.link_result(index, id, cx).or(flat) {
+            self.status = Some(note);
+        }
         cx.notify();
         Ok(index)
     }
@@ -462,15 +647,28 @@ overlap 0.6")
             }
             return;
         };
-        let mut added = Vec::new();
+        let (mut one_each, mut several, mut notes) = (Vec::new(), Vec::new(), Vec::new());
         for path in paths {
-            match project.add_structure_file(&path, None) {
-                Ok(entry) => added.push(entry.id),
+            match crate::add_molecule::import_file(project, &path) {
+                Ok((entries, None)) => one_each.extend(entries.iter().map(|e| e.id)),
+                Ok((entries, Some(note))) => {
+                    several.extend(entries.iter().map(|e| e.id));
+                    notes.push(note);
+                }
                 Err(e) => self.status = Some(format!("{e:#}")),
             }
         }
-        for id in added {
+        for id in one_each {
             self.load_structure_async(id, false, cx);
+        }
+        // Records from one SDF are small; added here, their summary stays on screen.
+        for id in several {
+            if let Err(e) = self.add_structure_to_scene(id, cx) {
+                notes.push(format!("{e:#}"));
+            }
+        }
+        if !notes.is_empty() {
+            self.status = Some(notes.join(" · "));
         }
         cx.notify();
     }
@@ -478,17 +676,20 @@ overlap 0.6")
     fn load_file_without_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         match Structure::load(&path) {
             Ok(s) => {
+                let flat = crate::add_molecule::flat_note(&s);
                 self.viewer.update(cx, |v, cx| {
                     v.add_structure(s, None, cx);
                 });
-                self.status = Some("Opened without a project — create a project to keep it".into());
+                self.status = Some(
+                    flat.unwrap_or_else(|| "Opened without a project: create a project to keep it".into()),
+                );
             }
             Err(e) => self.status = Some(format!("{e:#}")),
         }
         cx.notify();
     }
 
-    fn prompt_add_structure(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn prompt_add_structure(&mut self, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -598,12 +799,27 @@ overlap 0.6")
                 selection: std::mem::take(&mut state.selection),
                 frame: 0,
                 visible: true,
+                link: None,
             });
         }
         let mut loaded = Vec::new();
+        let mut missing = 0;
         for entity in &state.entities {
             let id = entity.structure_id.context("view references a structure outside the project")?;
+            let removed = self.project.as_ref().is_some_and(|p| p.structure(id).ok().flatten().is_none());
+            if removed {
+                // Taken out of the project since the view was saved.
+                missing += 1;
+                continue;
+            }
             loaded.push((self.read_structure(id)?, id, entity.clone()));
+        }
+        anyhow::ensure!(!loaded.is_empty(), "every structure in this view has been removed from the project");
+        if missing > 0 {
+            self.status = Some(format!(
+                "Opened view '{}' without {missing} structure(s) removed from the project since it was saved",
+                view.name
+            ));
         }
         self.viewer.update(cx, |v, cx| {
             v.clear(cx);
@@ -664,69 +880,72 @@ overlap 0.6")
         self.viewer.update(cx, |v, cx| v.set_components(components, cx));
     }
 
-    fn align_onto_active(&mut self, mobile: usize, cx: &mut Context<Self>) {
-        let Some(target) = self.viewer.read(cx).active_index() else { return };
-        let result = self
-            .viewer
-            .update(cx, |v, cx| v.align(mobile, target, &AlignOptions::default(), cx));
-        self.status = Some(match result {
-            Ok(fit) => format!(
-                "Aligned: RMSD {:.2} Å over {} of {} Cα pairs (Ctrl+Z to undo)",
-                fit.rmsd, fit.n_aligned, fit.n_pairs
-            ),
-            Err(e) => format!("Align failed: {e:#}"),
-        });
-        cx.notify();
-    }
-
     // ---------------------------------------------------------------- render
 
+    /// The objects in the scene, each followed by what is attached to it.
     fn render_scene_section(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let viewer = self.viewer.read(cx);
         let active = viewer.active_index();
+        let count = viewer.entities().len();
         let mut scene = section_body();
-        if viewer.entities().len() > 1 {
+        if count > 1 {
+            let show_all = |id: &'static str, label: &'static str, visible: bool| {
+                Button::new(id)
+                    .icon(if visible { IconName::Eye } else { IconName::EyeOff })
+                    .label(label)
+                    .ghost()
+                    .xsmall()
+                    .tooltip(if visible { "Show every object" } else { "Hide every object" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.viewer.update(cx, |v, cx| {
+                            for j in 0..v.entities().len() {
+                                v.set_visible(j, visible, cx);
+                            }
+                        });
+                    }))
+            };
             scene = scene.child(
                 div()
                     .flex()
                     .gap_1()
-                    .child(
-                        Button::new("show-all")
-                            .icon(IconName::Eye)
-                            .label("Show all")
-                            .ghost()
-                            .xsmall()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.viewer.update(cx, |v, cx| {
-                                    for j in 0..v.entities().len() {
-                                        v.set_visible(j, true, cx);
-                                    }
-                                });
-                            })),
-                    )
-                    .child(
-                        Button::new("hide-all")
-                            .icon(IconName::EyeOff)
-                            .label("Hide all")
-                            .ghost()
-                            .xsmall()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.viewer.update(cx, |v, cx| {
-                                    for j in 0..v.entities().len() {
-                                        v.set_visible(j, false, cx);
-                                    }
-                                });
-                            })),
-                    ),
+                    .child(show_all("show-all", "Show all", true))
+                    .child(show_all("hide-all", "Hide all", false)),
             );
         }
-        for (i, e) in viewer.entities().iter().enumerate() {
+
+        // Roots in scene order, each followed by its followers, indented.
+        fn add(viewer: &Viewer, i: usize, depth: usize, order: &mut Vec<(usize, usize)>) {
+            if order.iter().any(|&(j, _)| j == i) {
+                return;
+            }
+            order.push((i, depth));
+            for j in 0..viewer.entities().len() {
+                if viewer.leader_of(j) == Some(i) {
+                    add(viewer, j, depth + 1, order);
+                }
+            }
+        }
+        let mut order = Vec::new();
+        for i in 0..count {
+            if viewer.leader_of(i).is_none() {
+                add(viewer, i, 0, &mut order);
+            }
+        }
+        // Anything a damaged view left in a loop is still listed.
+        for i in 0..count {
+            add(viewer, i, 0, &mut order);
+        }
+
+        for (i, depth) in order {
+            let e = &viewer.entities()[i];
             let is_active = Some(i) == active;
             let visible = e.visible;
-            let mut row = div()
+            let row = div()
                 .flex()
                 .items_center()
                 .gap_1()
+                .pl(px(14.0 * depth.min(4) as f32))
+                .when(depth > 0, |d| d.child(div().text_xs().text_color(muted()).child("↳")))
                 .child(
                     // The eye: click to show or hide, shift-click to show only this one.
                     Button::new(("vis", i))
@@ -747,135 +966,30 @@ overlap 0.6")
                             });
                         })),
                 )
-                .child(div().flex_1().when(!visible, |d| d.opacity(0.45)).child(
+                .child(div().flex_1().min_w_0().when(!visible, |d| d.opacity(0.45)).child(
                     list_row(("entity", i), e.name.clone(), is_active).on_click(cx.listener(move |this, _, _, cx| {
+                        this.bar_menu = None;
                         this.viewer.update(cx, |v, cx| v.set_active(i, cx));
                     })),
-                ));
-            if !is_active && active.is_some() {
-                row = row.child(
-                    Button::new(("align", i))
-                        .label("Align")
+                ))
+                .when(viewer.is_offset(i), |d| d.child(div().text_xs().text_color(rgb(0xd8a657)).child("moved")))
+                .child(
+                    Button::new(("remove-entity", i))
+                        .label("×")
+                        .ghost()
                         .xsmall()
-                        .on_click(cx.listener(move |this, _, _, cx| this.align_onto_active(i, cx))),
+                        .tooltip("Remove from the scene (Ctrl+Z brings it back; the project keeps its file)")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.bar_menu = None;
+                            this.viewer.update(cx, |v, cx| v.remove_entity(i, cx));
+                        })),
                 );
-            }
-            row = row.child(
-                Button::new(("remove-entity", i))
-                    .label("×")
-                    .ghost()
-                    .xsmall()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.viewer.update(cx, |v, cx| v.remove_entity(i, cx));
-                    })),
-            );
             scene = scene.child(row);
         }
-
-        if let Some(i) = active {
-            let e = &viewer.entities()[i];
-            // A complex (protein and ligand together) cannot be docked until the ligand is its own entity.
-            let has_ligand = e.structure.residues.iter().any(|r| {
-                r.atoms.len() >= 4 && r.atoms.start < r.atoms.end && e.structure.kind(r.atoms.start as usize) == molecule::AtomKind::Ligand
-            });
-            let has_polymer = (0..e.structure.atoms.len()).any(|a| e.structure.kind(a) == molecule::AtomKind::Polymer);
-            if has_ligand && has_polymer {
-                scene = scene
-                    .child(
-                        Button::new("split-ligand")
-                            .label("Split ligand off")
-                            .xsmall()
-                            .on_click(cx.listener(move |this, _, _, cx| this.split_ligand(i, cx))),
-                    )
-                    .child(div().text_xs().text_color(muted()).child(
-                        "This entity holds a protein and a ligand. Split them to dock the ligand or measure against the protein.",
-                    ));
-            }
-            let frames = e.structure.frame_count();
-            if frames > 1 {
-                let frame = e.frame;
-                let playing = viewer.is_playing();
-                scene = scene.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .text_xs()
-                        .child(Button::new("frame-prev").label("◀").xsmall().on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                this.viewer
-                                    .update(cx, |v, cx| v.set_frame(i, (frame + frames - 1) % frames, cx));
-                            },
-                        )))
-                        .child(format!("frame {}/{}", frame + 1, frames))
-                        .child(Button::new("frame-next").label("▶").xsmall().on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                this.viewer.update(cx, |v, cx| v.set_frame(i, (frame + 1) % frames, cx));
-                            },
-                        )))
-                        .child({
-                            let b = Button::new("play")
-                                .label(if playing { "Pause" } else { "Play" })
-                                .xsmall()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.viewer.update(cx, |v, cx| v.toggle_playback(cx));
-                                }));
-                            if playing { b.primary() } else { b }
-                        })
-                        .child(Button::new("fit-frames").label("Fit frames").xsmall().on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                let r = this.viewer.update(cx, |v, cx| v.fit_frames(i, 0, cx));
-                                this.status = Some(match r {
-                                    Ok(rmsd) => format!("Frames fitted to frame 1 (mean Cα RMSD {rmsd:.2} Å)"),
-                                    Err(e) => format!("{e:#}"),
-                                });
-                                cx.notify();
-                            },
-                        ))),
-                );
-            }
-            scene = scene.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(Button::new("grab").label("Grab (G)").xsmall().on_click(cx.listener(|this, _, window, cx| {
-                        this.viewer.update(cx, |v, cx| v.start_pose(crate::viewer::PoseMode::Grab, cx));
-                        window.focus(&this.viewer.focus_handle(cx));
-                    })))
-                    .child(Button::new("rotate").label("Rotate (R)").xsmall().on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.viewer.update(cx, |v, cx| v.start_pose(crate::viewer::PoseMode::Rotate, cx));
-                            window.focus(&this.viewer.focus_handle(cx));
-                        },
-                    )))
-                    .child(Button::new("undo").label("Undo").xsmall().on_click(cx.listener(|this, _, _, cx| {
-                        this.viewer.update(cx, |v, cx| v.undo(cx));
-                    })))
-                    .child(Button::new("apply-transform").label("Apply transform").xsmall().on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.viewer.update(cx, |v, cx| v.apply_transform(i, cx));
-                        },
-                    )))
-                    .when(self.project.is_some(), |el| {
-                        el.child(Button::new("export-pose").label("Export pose").xsmall().on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                this.status = Some(match this.export_pose(i, cx) {
-                                    Ok(s) => s,
-                                    Err(e) => format!("{e:#}"),
-                                });
-                                cx.notify();
-                            },
-                        )))
-                    }),
-            );
-        }
-        if viewer.entities().len() > 1 {
-            scene = scene.child(div().text_xs().text_color(muted()).child(
-                "Click an entity to make it active · Align superposes a row onto the active entity · Ctrl+Z undoes",
-            ));
-        }
-        scene
+        scene.child(div().text_xs().text_color(muted()).child(
+            "Click an object to select it: its actions are in the bar under the 3D view. \
+             Indented objects move with the one above.",
+        ))
     }
 
     fn render_left(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -910,13 +1024,13 @@ overlap 0.6")
                             .gap_1()
                             .child(
                                 Button::new("switch-project")
-                                    .label("Open project…")
+                                    .label("Open project…").tooltip("Open another project folder")
                                     .small()
                                     .on_click(cx.listener(|this, _, _, cx| this.prompt_open_project(cx))),
                             )
                             .child(
                                 Button::new("close-project")
-                                    .label("Close")
+                                    .label("Close").tooltip("Close this project; its files stay on disk")
                                     .small()
                                     .on_click(cx.listener(|this, _, _, cx| this.close_project(cx))),
                             ),
@@ -931,7 +1045,7 @@ overlap 0.6")
                             .child(div().flex_1().child(Input::new(&self.new_project_name).small()))
                             .child(
                                 Button::new("create-project")
-                                    .label("Create")
+                                    .label("Create").tooltip("Create a project with this name")
                                     .primary()
                                     .small()
                                     .on_click(cx.listener(|this, _, window, cx| this.create_project(window, cx))),
@@ -939,7 +1053,7 @@ overlap 0.6")
                     )
                     .child(
                         Button::new("open-project")
-                            .label("Open project folder…")
+                            .label("Open project folder…").tooltip("Open an existing project folder")
                             .small()
                             .on_click(cx.listener(|this, _, _, cx| this.prompt_open_project(cx))),
                     );
@@ -965,21 +1079,42 @@ overlap 0.6")
                 }
             }
         }
+        if matches!(tab, LeftTab::Project | LeftTab::Scene) {
+            panel = panel.child(
+                Button::new("add-molecule")
+                    .label("+ Add molecule…")
+                    .primary()
+                    .small()
+                    .tooltip("From SMILES, or from an SDF, MOL, CIF or PDB file")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_add_molecule(window, cx))),
+            );
+        }
         if tab == LeftTab::Project {
             panel = panel.child(project_section);
-            panel = panel
-                .child(heading("Example"))
-                .child(div().text_xs().text_color(muted()).child(
-                    "HIV-1 protease with its inhibitor indinavir (1HSG), already split into receptor and ligand with a search box, \
-                     ready to dock. Creates a project if none is open.",
-                ))
-                .child(
-                    Button::new("load-example")
-                        .label("Load the example")
-                        .primary()
-                        .small()
-                        .on_click(cx.listener(|this, _, _, cx| this.load_example(cx))),
+            // Only where there is nothing yet to work on: before a project is
+            // open, or while it holds no structures.
+            let empty = self.project.as_ref().is_none_or(|p| p.structures().map(|s| s.is_empty()).unwrap_or(true));
+            if empty {
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .pt_2()
+                        .child(div().flex_1().text_xs().text_color(muted()).child("New here? Try 1HSG, ready to dock."))
+                        .child(
+                            Button::new("load-example")
+                                .label("Load example")
+                                .tooltip(
+                                    "HIV-1 protease with its inhibitor indinavir (1HSG), split into receptor and ligand with a search box. \
+                                     Creates a project if none is open.",
+                                )
+                                .ghost()
+                                .small()
+                                .on_click(cx.listener(|this, _, _, cx| this.load_example(cx))),
+                        ),
                 );
+            }
         }
 
         if let (LeftTab::Project, Some(project)) = (tab, &self.project) {
@@ -1003,13 +1138,76 @@ overlap 0.6")
                     Some(src) if src.starts_with("pose:") => format!("{}  ·  pose", entry.name),
                     _ => entry.name.clone(),
                 };
+                if self.confirm_remove == Some(id) {
+                    structures = structures.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(0x3a2326))
+                            .child(div().text_sm().child(format!("Remove {}?", entry.name)))
+                            .child(div().text_xs().text_color(muted()).child(format!(
+                                "Deletes {} from the project folder and takes it out of the scene.",
+                                entry.file
+                            )))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_1()
+                                    .child(
+                                        Button::new(("remove-structure-yes", id as usize))
+                                            .label("Remove")
+                                            .danger()
+                                            .small()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.status = Some(match this.remove_structure(id, cx) {
+                                                    Ok(done) => done,
+                                                    Err(e) => format!("Could not remove it: {e:#}"),
+                                                });
+                                                this.confirm_remove = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("remove-structure-no", id as usize))
+                                            .label("Cancel")
+                                            .small()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_remove = None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    );
+                    continue;
+                }
                 structures = structures.child(
-                    list_row(("structure", id as usize), label, in_scene.contains(&id)).on_click(cx.listener(
-                        move |this, event: &ClickEvent, _, cx| {
-                            // Off the UI thread: a trajectory takes seconds to parse.
-                            this.load_structure_async(id, event.modifiers().shift, cx);
-                        },
-                    )),
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(
+                            list_row(("structure", id as usize), label, in_scene.contains(&id))
+                                .flex_1()
+                                .min_w_0()
+                                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                    // Off the UI thread: a trajectory takes seconds to parse.
+                                    this.load_structure_async(id, event.modifiers().shift, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("remove-structure", id as usize))
+                                .label("×")
+                                .ghost()
+                                .xsmall()
+                                .tooltip("Remove from the project (asks first)")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.confirm_remove = Some(id);
+                                    cx.notify();
+                                })),
+                        ),
                 );
             }
             structures = structures
@@ -1019,13 +1217,13 @@ overlap 0.6")
                         .gap_1()
                         .child(
                             Button::new("add-structure")
-                                .label("Add files…")
+                                .label("Add files…").tooltip("Copy structure files into the project and add them to the scene")
                                 .small()
                                 .on_click(cx.listener(|this, _, _, cx| this.prompt_add_structure(cx))),
                         )
                         .child(
                             Button::new("add-folder")
-                                .label("Add folder…")
+                                .label("Add folder…").tooltip("Add every structure file in a folder")
                                 .small()
                                 .on_click(cx.listener(|this, _, _, cx| this.prompt_add_folder(cx))),
                         ),
@@ -1041,7 +1239,7 @@ overlap 0.6")
 
         if tab == LeftTab::Scene {
             if self.viewer.read(cx).entities().is_empty() {
-                panel = panel.child(div().text_xs().text_color(muted()).child("The scene is empty. Add a structure from the Project tab."));
+                panel = panel.child(div().text_xs().text_color(muted()).child("The scene is empty. Add a molecule above, or click a structure in the Project tab."));
             } else {
                 let scene = self.render_scene_section(cx);
                 panel = panel.child(scene);
@@ -1051,6 +1249,11 @@ overlap 0.6")
         if tab == LeftTab::Measure {
             let measure = self.render_measure_tab(cx);
             panel = panel.child(measure);
+        }
+
+        if tab == LeftTab::Build {
+            let build = self.render_build_tab(cx);
+            panel = panel.child(build);
         }
 
         if tab == LeftTab::Jobs {
@@ -1064,6 +1267,9 @@ overlap 0.6")
 
         if tab == LeftTab::Results && self.project.is_some() {
             let mut any = false;
+            if let Some(controls) = self.render_result_controls(cx) {
+                panel = panel.child(controls);
+            }
             if let Some(cavities) = self.render_cavities_section(cx) {
                 panel = panel.child(cavities);
                 any = true;
@@ -1100,7 +1306,7 @@ overlap 0.6")
                         )))
                         .child(
                             Button::new(("delete-view", id as usize))
-                                .label("×")
+                                .label("×").tooltip("Delete this saved view")
                                 .ghost()
                                 .xsmall()
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1114,7 +1320,7 @@ overlap 0.6")
             }
             views = views.child(
                 Button::new("save-view")
-                    .label("Save current view")
+                    .label("Save current view").tooltip("Remember the camera, objects, styles and measurements")
                     .small()
                     .on_click(cx.listener(|this, _, _, cx| this.quick_save_view(cx))),
             );
@@ -1154,6 +1360,7 @@ overlap 0.6")
                 row = row.child(
                     Button::new(SharedString::from(format!("preset-{key}")))
                         .label(label)
+                        .tooltip("Redraw the selected object in this style")
                         .xsmall()
                         .on_click(cx.listener(move |this, _, _, cx| this.apply_preset(key, cx))),
                 );
@@ -1170,6 +1377,7 @@ overlap 0.6")
                         .child(
                             Button::new(("remove-component", i))
                                 .label("×")
+                                .tooltip("Stop drawing this layer")
                                 .ghost()
                                 .xsmall()
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1184,14 +1392,15 @@ overlap 0.6")
                     .flex()
                     .gap_1()
                     .child({
-                        let b = Button::new("water").label("Water").small().on_click(cx.listener(move |this, _, _, cx| {
+                        let b = Button::new("water").label("Show water").tooltip("Draw the selected object's water molecules").small().on_click(cx.listener(move |this, _, _, cx| {
                             this.viewer.update(cx, |v, cx| v.set_water_visible(!water, cx));
                         }));
                         if water { b.primary() } else { b }
                     })
                     .child(
                         Button::new("reset-view")
-                            .label("Reset view")
+                            .label("Fit all")
+                            .tooltip("Move the camera to show everything (Home)")
                             .small()
                             .on_click(cx.listener(|this, _, _, cx| this.viewer.update(cx, |v, cx| v.reset_view(cx)))),
                     )
@@ -1199,6 +1408,7 @@ overlap 0.6")
                         el.child(
                             Button::new("clear-selection")
                                 .label("Clear selection")
+                                .tooltip("Deselect the atoms of the selected object")
                                 .small()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.viewer.update(cx, |v, cx| v.set_selection(Vec::new(), cx));
@@ -1276,7 +1486,40 @@ impl Render for Workspace {
             self.pocket_filter
                 .update(cx, |input, cx| input.set_value(text, window, cx));
         }
-        let toggle = |id: &'static str, label: &'static str| Button::new(id).label(label).ghost().xsmall();
+        if let Some(request) = self.dock_request.take() {
+            self.open_dock_proteins(Some(request), window, cx);
+        }
+        let toggle = |id: &'static str, label: &'static str, tip: &'static str| {
+            Button::new(id).label(label).tooltip(tip).ghost().xsmall()
+        };
+        let has_networks = self.network.read(cx).has_networks();
+        if !has_networks {
+            self.centre_network = false;
+        }
+        let tab = |id: &'static str, label: &'static str, tip: &'static str, on: bool| {
+            use gpui_component::Selectable as _;
+            Button::new(id).label(label).tooltip(tip).ghost().xsmall().selected(on)
+        };
+        let centre_tabs = has_networks.then(|| {
+            div()
+                .flex()
+                .gap_1()
+                .child(tab("centre-3d", "3D", "The 3D view", !self.centre_network).on_click(cx.listener(|this, _, _, cx| {
+                    this.centre_network = false;
+                    cx.notify();
+                })))
+                .child(tab("centre-network", "Network", "Interaction networks from STRING", self.centre_network).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        if this.network.read(cx).current_id().is_none()
+                            && let Some(latest) = this.project.as_ref().and_then(|p| p.latest_network().ok().flatten())
+                        {
+                            this.show_network(latest.id, None, cx);
+                        }
+                        this.centre_network = true;
+                        cx.notify();
+                    }),
+                ))
+        });
         let toolbar = div()
             .absolute()
             .top_2()
@@ -1284,26 +1527,64 @@ impl Render for Workspace {
             .right_2()
             .flex()
             .justify_between()
-            .child(toggle("toggle-left", if self.left_open { "◀ Projects" } else { "▶ Projects" }).on_click(
-                cx.listener(|this, _, _, cx| {
-                    this.left_open = !this.left_open;
-                    cx.notify();
-                }),
-            ))
             .child(
                 div()
+                    .occlude()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        toggle(
+                            "toggle-left",
+                            if self.left_open { "◀ Hide panel" } else { "▶ Show panel" },
+                            "The left panel: project, scene, jobs, results, measure and views",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.left_open = !this.left_open;
+                            cx.notify();
+                        })),
+                    )
+                    .children(centre_tabs),
+            )
+            .child(
+                div()
+                    .occlude()
                     .flex()
                     .gap_1()
-                    .child(toggle("open-settings", "⚙ Settings").on_click(cx.listener(|this, _, window, cx| {
-                        this.open_settings(crate::settings::Tab::Llm, window, cx);
-                    })))
-                    .child(toggle("toggle-right", if self.right_open { "Assistant ▶" } else { "◀ Assistant" }).on_click(
-                        cx.listener(|this, _, _, cx| {
+                    .child(toggle("fit-all", "Fit all", "Move the camera to show everything (Home)").on_click(
+                        cx.listener(|this, _, _, cx| this.viewer.update(cx, |v, cx| v.reset_view(cx))),
+                    ))
+                    .child(toggle("open-help", "?", "Mouse and keyboard controls").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.help_open = !this.help_open;
+                            cx.notify();
+                        },
+                    )))
+                    .child(toggle("open-settings", "⚙ Settings", "Assistant providers, tools and general settings").on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.open_settings(crate::settings::Tab::Llm, window, cx);
+                        }),
+                    ))
+                    .child(
+                        toggle(
+                            "toggle-right",
+                            if self.right_open { "Assistant ▶" } else { "◀ Assistant" },
+                            "Show or hide the assistant",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
                             this.right_open = !this.right_open;
                             cx.notify();
-                        }),
-                    )),
+                        })),
+                    ),
             );
+        let help = (self.help_open && !self.centre_network).then(|| div().absolute().top_10().right_2().child(self.render_help(cx)));
+        let action_bar = self
+            .render_action_bar(cx)
+            .filter(|_| !self.centre_network)
+            .map(|bar| div().absolute().bottom_3().left_2().right_2().flex().justify_center().child(bar));
+        // The 3D view stays mounted under the Network tab, so switching back is instant.
+        let network = self
+            .centre_network
+            .then(|| div().absolute().inset_0().pt_10().bg(rgb(0x14161a)).occlude().child(self.network.clone()));
 
         let left = resizable_panel()
             .size(px(LEFT_WIDTH))
@@ -1323,7 +1604,10 @@ impl Render for Workspace {
                 .relative()
                 .size_full()
                 .child(self.viewer.clone())
-                .child(toolbar),
+                .children(network)
+                .child(toolbar)
+                .children(action_bar)
+                .children(help),
         );
 
         let right = resizable_panel()

@@ -6,15 +6,26 @@
 // (Nothing here prints; panics go to `crash.log`.)
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod action_bar;
+mod add_molecule;
 mod annotations;
 mod autodock_ui;
+mod build_panel;
 mod chat;
 mod config;
+mod dock_proteins;
 mod example;
 mod job_dialogs;
 mod jobs_ui;
+mod links;
+mod md_tools;
 mod measure_panel;
+mod network_tools;
+mod network_view;
+mod search_tools;
 mod settings;
+mod tool_script;
+mod torsion;
 mod tools;
 mod viewer;
 mod workspace;

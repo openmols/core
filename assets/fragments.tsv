@@ -1,0 +1,45 @@
+# Fragments the Build tab can attach. One [*] marks where the bond is made.
+# name	smiles	class	note
+Methyl	[*]C	alkyl	The smallest change; often worth a magic-methyl test
+Ethyl	[*]CC	alkyl	One carbon more than methyl, with a torsion of its own
+Isopropyl	[*]C(C)C	alkyl	Branched and bulkier; fills a shallow hydrophobic dent
+tert-Butyl	[*]C(C)(C)C	alkyl	Bulky and metabolically stable, but costly in strain
+Cyclopropyl	[*]C1CC1	alkyl	Rigid and small; a common methyl replacement
+Cyclohexyl	[*]C1CCCCC1	alkyl	Large and greasy; needs a real hydrophobic pocket
+Benzyl	[*]Cc1ccccc1	aryl	A phenyl on a flexible methylene linker
+Hydroxymethyl	[*]CO	polar	Adds a donor and acceptor one bond out
+Fluoro	[*]F	halogen	Blocks metabolism and tunes pKa with almost no bulk
+Chloro	[*]Cl	halogen	Larger than fluorine; can make a halogen bond
+Bromo	[*]Br	halogen	Strong halogen bond donor; heavy, useful as a probe
+Trifluoromethyl	[*]C(F)(F)F	halogen	Lipophilic and metabolically hard; bigger than methyl
+Trifluoromethoxy	[*]OC(F)(F)F	halogen	Lipophilic, and points away from the ring
+Hydroxy	[*]O	polar	Donor and acceptor; cheap potency if a partner is there
+Methoxy	[*]OC	polar	Acceptor only; the methyl caps the donor
+Methylsulfanyl	[*]SC	polar	Soft and polarisable; a larger methoxy
+Cyano	[*]C#N	polar	Linear acceptor that reaches into a narrow slot
+Nitro	[*][N+](=O)[O-]	polar	Strong acceptor, but a liability in a drug
+Amino	[*]N	basic	Donor pair; often picks up a salt bridge
+Methylamino	[*]NC	basic	One donor left, more lipophilic than amino
+Dimethylamino	[*]N(C)C	basic	Basic, no donor; improves solubility
+Carboxylic acid	[*]C(=O)O	acidic	Charged at pH 7; strong but hurts permeability
+Methyl ester	[*]C(=O)OC	polar	The acid's prodrug form; acceptor only
+Primary amide	[*]C(=O)N	polar	Donor and acceptor; a reliable first try
+Acetamido	[*]NC(=O)C	polar	Amide joined through its nitrogen
+Acetyl	[*]C(=O)C	polar	A plain ketone acceptor
+Sulfonamide	[*]S(=O)(=O)N	polar	Two acceptors and a donor, held rigidly apart
+Methylsulfonyl	[*]S(=O)(=O)C	polar	Strong acceptor pair, no donor
+Phenyl	[*]c1ccccc1	aryl	Flat and hydrophobic; the default aryl
+4-Fluorophenyl	[*]c1ccc(F)cc1	aryl	Phenyl with the para position blocked
+Pyridin-2-yl	[*]c1ccccn1	heteroaryl	Acceptor next to the bond; can chelate
+Pyridin-3-yl	[*]c1cccnc1	heteroaryl	Acceptor pointing sideways; often the best of the three
+Pyridin-4-yl	[*]c1ccncc1	heteroaryl	Acceptor straight out from the ring
+Imidazol-1-yl	[*]n1ccnc1	heteroaryl	Joined through nitrogen; the other N accepts
+Pyrazol-1-yl	[*]n1cccn1	heteroaryl	Joined through nitrogen, acceptor adjacent
+Thiophen-2-yl	[*]c1cccs1	heteroaryl	A phenyl replacement, smaller and more lipophilic
+Furan-2-yl	[*]c1ccco1	heteroaryl	Small aromatic acceptor; can be metabolically fragile
+Tetrazol-5-yl	[*]c1nnn[nH]1	acidic	A carboxylic acid bioisostere with better permeability
+1,3,4-Oxadiazol-2-yl	[*]c1nnco1	heteroaryl	Flat acceptor-rich ester bioisostere
+Morpholin-4-yl	[*]N1CCOCC1	saturated ring	Weakly basic and soluble; a workhorse
+Piperidin-1-yl	[*]N1CCCCC1	saturated ring	Basic and greasy
+Piperazin-1-yl	[*]N1CCNCC1	saturated ring	Two nitrogens; the far one takes a salt bridge
+Pyrrolidin-1-yl	[*]N1CCCC1	saturated ring	Smaller and more three-dimensional than piperidine

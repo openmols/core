@@ -95,6 +95,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
+ "sources",
  "ureq",
 ]
 
@@ -5962,6 +5963,18 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "sources"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]

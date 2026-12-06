@@ -13,6 +13,19 @@ GPU tests (`crates/render/tests/overlay.rs`) render headlessly and skip themselv
 there is no adapter. Set `OPENMOLS_SKIP_GPU_TESTS=1` to skip them explicitly (CI does).
 Tests that need Docker or the network are `#[ignore]`d; run them with `cargo test -- --ignored`.
 
+**Testing the assistant's tools without a model.** `OPENMOLS_TOOL_SCRIPT=tests/tool-scripts/scene.json
+OPENMOLS_TOOL_LOG=out.jsonl OPENMOLS_TOOL_EXIT=1 OPENMOLS_CONFIG=scratch.json openmols` runs a list of tool
+calls through the same dispatch the chat uses (`chat::call_tool`) and writes one JSON line per call with
+the result and how long it took. `scene.json` needs only the network (RCSB); `docking.json` needs Docker
+(AutoDock, RDKit). Each file ends with calls that should fail, because a model will make those calls too:
+the message has to say what to do instead. Add a step whenever a tool gets a new argument or a bug.
+Extra steps exist only in the script: `create_project`, `open_project` (a folder in the projects
+directory) and `pause`.
+
+`OPENMOLS_OPEN_DOCK=1` puts the project's first structures in the scene and opens the Dock proteins
+dialog at startup, so the real app can be smoke-tested (use `OPENMOLS_CONFIG` to keep your settings
+out of it). `OPENMOLS_PROMPT` sends a prompt to the assistant.
+
 If the app panics, the backtrace is written to `crash.log` in the config folder
 (`%APPDATA%\openmols` on Windows, `~/.config/openmols` elsewhere).
 
@@ -39,6 +52,9 @@ are the template.
    name, add the tool to the matrix in `.github/workflows/containers.yml` (a test keeps the
    names and `IMAGE_VERSION` in step), and put OCI `source` and `licenses` labels in the
    Dockerfile. Bump the `:N` tag everywhere when a Dockerfile changes.
+   Software that others already publish as an image (Rosetta) is a **third-party image**: no
+   Dockerfile of ours, listed in `THIRD_PARTY`, pinned to a release tag, never in `containers.yml`,
+   and with a `Licence` the user accepts before the first pull. A test enforces all of that.
 2. **Command builder and parser** in `crates/jobs/src/<tool>.rs`.
    `command(settings) -> Result<String>` returns the shell script run in the job folder;
    refuse bad input there (it ends up in a shell). Write `parse_*` against a real output

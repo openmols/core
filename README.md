@@ -41,13 +41,26 @@ have given permission; until then it is built from your own copy (Settings → T
 ## What it does
 
 - **Viewer.** Cartoon, Gaussian surface, ball & stick, spacefill, licorice and backbone, with
-  several structures in one scene, rigid-body posing (`G` / `R`, Blender-style), alignment,
-  and ensembles or trajectories played as frames.
+  several structures in one scene, rigid-body posing (`G` / `R`, Blender-style), superposition,
+  and ensembles or trajectories played as frames. A bar under the 3D view holds the selected
+  object's actions, and **?** lists every mouse and keyboard control.
+- **Results stay in place.** Cavities, docking poses and split-off ligands are attached to
+  their protein: move it and they (and the docking box) move with it. Clicking a result marks
+  and labels it on the 3D view without moving the camera.
+- **Molecules.** **+ Add molecule…** takes a SMILES (RDKit builds one 3D shape with hydrogens,
+  in Docker) or files: SDF / MOL (V2000 and V3000, up to 25 molecules from one SDF), molecule
+  CIF (PDB ligand or small-molecule crystal; crystal symmetry is not applied), PDB and mmCIF.
 - **Projects.** One folder plus a SQLite file per campaign: structures, saved views, notes,
   chats and every job that was run.
 - **Docking.** AutoDock Vina and AutoDock4, including **covalent docking** to Cys, Lys, Ser
-  and Tyr (Meeko's tethered method); FRODOCK for protein–protein docking if you supply your own copy.
+  and Tyr (Meeko's tethered method); FRODOCK for protein–protein docking.
   Results load as frames of one entity, best pose first.
+- **Protein–protein docking.** **Dock proteins…** looks at what is in the scene, asks whether you know
+  where the partners meet, recommends a method and tells you the cost before it starts: Rosetta
+  refines, searches nearby or everywhere and scores the interface; for large pairs (a spike trimer
+  against a filament) FRODOCK searches first and Rosetta refines its best poses. Rosetta is free for
+  non-commercial use only: you accept its licence in the app and the image is pulled from
+  RosettaCommons, not from openmols. The assistant can describe, configure or run the same plan.
 - **Pockets.** pyKVFinder on one structure or across every frame of an ensemble, merged into
   consensus pockets scored by persistence.
 - **Measure.** Click-to-measure distances, angles and dihedrals; H-bond / contact / clash

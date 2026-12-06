@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/molecule", "crates/render", "crates/project", "crates/llm", "crates/jobs", "crates/app"]
+members = ["crates/sources", "crates/molecule", "crates/render", "crates/project", "crates/llm", "crates/jobs", "crates/app"]
 
 [workspace.package]
 version = "0.0.1"
@@ -19,6 +19,7 @@ serde_json = "1"
 project = { path = "crates/project" }
 llm = { path = "crates/llm" }
 jobs = { path = "crates/jobs" }
+sources = { path = "crates/sources" }
 
 # Full debug info for GPUI + wgpu overflows MSVC's PDB limits (LNK1318).
 [profile.dev]

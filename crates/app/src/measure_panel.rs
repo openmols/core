@@ -23,7 +23,7 @@ impl Workspace {
         // Modes.
         let mut modes = div().flex().flex_wrap().gap_1();
         for (m, key) in [(MeasureMode::Distance, "M"), (MeasureMode::Angle, "A"), (MeasureMode::Dihedral, "D")] {
-            let b = Button::new(SharedString::from(format!("measure-{}", m.label())))
+            let b = Button::new(SharedString::from(format!("measure-{}", m.label()))).tooltip("Click atoms in the 3D view to measure; Esc stops")
                 .label(format!("{} ({key})", m.label()))
                 .xsmall()
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -62,7 +62,7 @@ impl Workspace {
                         .gap_1()
                         .text_xs()
                         .child(
-                            Button::new(("annotation-eye", i))
+                            Button::new(("annotation-eye", i)).tooltip("Show or hide this measurement")
                                 .icon(if hidden { IconName::EyeOff } else { IconName::Eye })
                                 .ghost()
                                 .xsmall()
@@ -72,7 +72,7 @@ impl Workspace {
                         )
                         .child(div().flex_1().when(hidden, |d| d.opacity(0.45)).child(format!("{kind}  {text}")))
                         .child(
-                            Button::new(("annotation-remove", i))
+                            Button::new(("annotation-remove", i)).tooltip("Delete this measurement")
                                 .label("×")
                                 .ghost()
                                 .xsmall()
@@ -83,7 +83,7 @@ impl Workspace {
                 );
             }
             panel = panel.child(
-                Button::new("annotations-clear")
+                Button::new("annotations-clear").tooltip("Delete all measurements and objects, including the docking box")
                     .label("Clear all")
                     .xsmall()
                     .on_click(cx.listener(|this, _, _, cx| this.viewer.update(cx, |v, cx| v.clear_annotations(cx)))),
@@ -109,7 +109,7 @@ impl Workspace {
                 );
                 for (i, other) in others.into_iter().enumerate() {
                     panel = panel.child(
-                        Button::new(("contacts-with", i))
+                        Button::new(("contacts-with", i)).tooltip("Find H-bonds, contacts and clashes between the selected object and this one")
                             .label(format!("{other}  (≤ 4 Å)"))
                             .xsmall()
                             .on_click(cx.listener(move |this, _, _, cx| this.add_contacts(other.clone(), cx))),
@@ -143,7 +143,7 @@ impl Workspace {
                 .flex_wrap()
                 .gap_1()
                 .child({
-                    let b = Button::new("box-place")
+                    let b = Button::new("box-place").tooltip("Click an atom to centre a new docking box on it")
                         .label("Place on an atom…")
                         .xsmall()
                         .disabled(!has_active)
@@ -156,14 +156,14 @@ impl Workspace {
                     if placing { b.primary() } else { b }
                 })
                 .child(
-                    Button::new("box-from-selection")
+                    Button::new("box-from-selection").tooltip("Put the docking box around the selection, or the ligand if nothing is selected")
                         .label("Box the selection / ligand")
                         .xsmall()
                         .disabled(!has_active)
                         .on_click(cx.listener(|this, _, _, cx| this.box_selection(cx))),
                 )
                 .child(
-                    Button::new("box-clear")
+                    Button::new("box-clear").tooltip("Delete the docking box")
                         .label("Remove")
                         .xsmall()
                         .ghost()
@@ -192,7 +192,7 @@ impl Workspace {
                 .flex_wrap()
                 .gap_1()
                 .child({
-                    let b = Button::new("volume-toggle")
+                    let b = Button::new("volume-toggle").tooltip("Wrap the selection (or the whole object) in a see-through surface")
                         .label("Translucent surface")
                         .xsmall()
                         .disabled(!has_active)
@@ -200,7 +200,7 @@ impl Workspace {
                     if volume.is_some() { b.primary() } else { b }
                 })
                 .child({
-                    let b = Button::new("volume-wire")
+                    let b = Button::new("volume-wire").tooltip("Draw that surface as a mesh as well")
                         .label("Wireframe")
                         .xsmall()
                         .disabled(!has_active)
@@ -208,7 +208,7 @@ impl Workspace {
                     if volume == Some(true) { b.primary() } else { b }
                 })
                 .child(
-                    Button::new("volume-exposure")
+                    Button::new("volume-exposure").tooltip("Colour the surface by how exposed to solvent each atom is")
                         .label("Colour by exposure")
                         .xsmall()
                         .disabled(!has_active || self.metrics_busy)
@@ -217,7 +217,7 @@ impl Workspace {
         ).child(div().text_xs().text_color(muted()).child(
             "Wraps the selection (or the whole entity) in a see-through surface; exposure colours buried atoms blue and free ones orange, counting the other entities in the scene.",
         )).child(
-            Button::new("metrics-run")
+            Button::new("metrics-run").tooltip("Compute surface area and volume of the selection")
                 .label(if self.metrics_busy { "Computing…" } else { "Measure active selection" })
                 .xsmall()
                 .disabled(!has_active || self.metrics_busy)
@@ -271,7 +271,7 @@ impl Workspace {
                 .map(|i| e.transform.transform_point3(e.structure.atoms[i].position))
                 .collect::<Vec<_>>()
         };
-        if let Some(Annotation::DockBox { center, size }) = annotations::box_around(&points, 5.0) {
+        if let Some(Annotation::DockBox { center, size, .. }) = annotations::box_around(&points, 5.0) {
             self.viewer.update(cx, |v, cx| v.set_dock_box(center, size, cx));
         }
         cx.notify();
@@ -432,6 +432,7 @@ impl Workspace {
             };
             (name(&args["entity"], "entity")?, name(&args["against"], "against")?)
         };
+        anyhow::ensure!(a != b, "pick two different entities: contacts compare one against another (split a ligand off a complex first with split_ligand)");
         let cutoff = args["cutoff"].as_f64().unwrap_or(4.0).clamp(2.0, 8.0) as f32;
         let use_selection = args["use_selection"].as_bool().unwrap_or(false);
         let annotation = {
@@ -463,55 +464,77 @@ impl Workspace {
             }
         }
         self.viewer.update(cx, |v, cx| v.add_annotation(annotation, cx));
-        Ok(format!("{a} vs {b} within {cutoff} Å: {summary}\n{}", lines.join("\n")))
+        let note = if use_selection && self.viewer.read(cx).entities().iter().find(|e| e.name == a).is_some_and(|e| e.selection.is_empty()) {
+            " (nothing is selected on the first entity, so all of it was used)"
+        } else {
+            ""
+        };
+        Ok(format!("{a} vs {b} within {cutoff} Å{note}: {summary}\n{}", lines.join("\n")))
     }
 
     /// `set_dock_box` tool.
     pub(crate) fn tool_dock_box(&mut self, args: &serde_json::Value, cx: &mut Context<Self>) -> anyhow::Result<String> {
         use anyhow::Context as _;
-        let vec3 = |v: &serde_json::Value| -> Option<[f32; 3]> {
-            let a = v.as_array()?;
-            Some([a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32, a.get(2)?.as_f64()? as f32])
-        };
-        match (vec3(&args["center"]), vec3(&args["size"])) {
+        let (center, size) = (
+            crate::tools::three_numbers(&args["center"], "center")?,
+            crate::tools::three_numbers(&args["size"], "size")?,
+        );
+        let how = match (center, size) {
             (Some(center), Some(size)) => {
+                anyhow::ensure!(
+                    size.iter().all(|s| *s >= 4.0),
+                    "every box size must be at least 4 Å (the engines need room), got {size:?}"
+                );
+                anyhow::ensure!(size.iter().all(|s| *s <= 200.0), "a box side over 200 Å is not a search box, got {size:?}");
                 self.viewer.update(cx, |v, cx| v.set_dock_box(center, size, cx));
+                "as given".to_string()
             }
-            _ => {
+            (Some(_), None) | (None, Some(_)) => anyhow::bail!("give both center and size, or neither (then use entity and around)"),
+            (None, None) => {
                 let padding = args["padding"].as_f64().unwrap_or(5.0) as f32;
-                let points: Vec<glam::Vec3> = {
+                anyhow::ensure!((0.0..=50.0).contains(&padding), "padding must be between 0 and 50 Å");
+                let around = args["around"].as_str();
+                anyhow::ensure!(matches!(around, None | Some("selection") | Some("ligand")), "around must be selection or ligand");
+                let (points, what): (Vec<glam::Vec3>, String) = {
                     let viewer = self.viewer.read(cx);
                     let e = match args["entity"].as_str() {
-                        Some(key) => viewer.find_entity(key).map(|i| &viewer.entities()[i]),
-                        None => viewer.active(),
-                    }
-                    .context("no such entity")?;
-                    let atoms: Vec<usize> = if !e.selection.is_empty() && args["around"].as_str() != Some("ligand") {
-                        e.selection.clone()
-                    } else {
-                        let ligand: Vec<usize> = (0..e.structure.atoms.len())
-                            .filter(|&i| e.structure.kind(i) == molecule::AtomKind::Ligand)
-                            .collect();
-                        if ligand.is_empty() { (0..e.structure.atoms.len()).collect() } else { ligand }
+                        Some(key) => viewer.find_entity(key).map(|i| &viewer.entities()[i]).with_context(|| format!("no entity '{key}'"))?,
+                        None => viewer.active().context("the scene is empty")?,
                     };
-                    atoms
-                        .into_iter()
-                        .map(|i| e.transform.transform_point3(e.structure.atoms[i].position))
-                        .collect()
+                    let ligand: Vec<usize> = (0..e.structure.atoms.len())
+                        .filter(|&i| e.structure.kind(i) == molecule::AtomKind::Ligand)
+                        .collect();
+                    let (atoms, what) = match around {
+                        Some("selection") => {
+                            anyhow::ensure!(!e.selection.is_empty(), "nothing is selected on {}: select residues first or use around ligand", e.name);
+                            (e.selection.clone(), format!("the selection on {}", e.name))
+                        }
+                        Some("ligand") => {
+                            anyhow::ensure!(!ligand.is_empty(), "{} has no ligand to wrap (split_ligand makes one, or give center and size)", e.name);
+                            (ligand, format!("the ligand of {}", e.name))
+                        }
+                        _ if !e.selection.is_empty() => (e.selection.clone(), format!("the selection on {}", e.name)),
+                        _ if !ligand.is_empty() => (ligand, format!("the ligand of {}", e.name)),
+                        _ => anyhow::bail!("{} has no selection and no ligand: give center and size, or select something first", e.name),
+                    };
+                    (
+                        atoms.into_iter().map(|i| e.transform.transform_point3(e.structure.atoms[i].position)).collect(),
+                        what,
+                    )
                 };
-                if let Some(Annotation::DockBox { center, size }) = annotations::box_around(&points, padding) {
-                    self.viewer.update(cx, |v, cx| v.set_dock_box(center, size, cx));
-                }
+                let Some(Annotation::DockBox { center, size, .. }) = annotations::box_around(&points, padding) else {
+                    anyhow::bail!("there are no atoms to wrap");
+                };
+                self.viewer.update(cx, |v, cx| v.set_dock_box(center, size.map(|s| s.max(4.0)), cx));
+                format!("around {what} with {padding:.0} Å padding")
             }
-        }
+        };
         let (c, s) = self.viewer.read(cx).dock_box().context("no box was made")?;
         Ok(format!(
-            "docking box centre {:.1}, {:.1}, {:.1}; size {:.1} x {:.1} x {:.1} A",
+            "docking box {how}: centre {:.1}, {:.1}, {:.1}; size {:.1} x {:.1} x {:.1} Å",
             c[0], c[1], c[2], s[0], s[1], s[2]
         ))
     }
-
-    /// `list_annotations` tool.
     pub(crate) fn tool_list_annotations(&self, cx: &Context<Self>) -> String {
         let v = self.viewer.read(cx);
         if v.annotations().is_empty() {
@@ -520,7 +543,14 @@ impl Workspace {
         v.annotations()
             .iter()
             .enumerate()
-            .map(|(i, a)| format!("{}. {} {}", i + 1, kind_name(a), value_text(v.entities(), a).unwrap_or_default()))
+            .map(|(i, a)| match a {
+                Annotation::Contacts { a: x, b: y, cutoff, .. } => format!(
+                    "{}. Contacts {x} vs {y} within {cutoff} Å: {}",
+                    i + 1,
+                    value_text(v.entities(), a).unwrap_or_default()
+                ),
+                _ => format!("{}. {} {}", i + 1, kind_name(a), value_text(v.entities(), a).unwrap_or_default()),
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }

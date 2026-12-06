@@ -11,12 +11,20 @@ on:
     paths:
       - "docker/pykvfinder/**"
       - "docker/autodock/**"
+      - "docker/md-build/**"
+      - "docker/md-martini/**"
+      - "docker/calvados/**"
+      - "docker/md-run/**"
       - "docker/frodock/**"
       - ".github/workflows/containers.yml"
   pull_request:
     paths:
       - "docker/pykvfinder/**"
       - "docker/autodock/**"
+      - "docker/md-build/**"
+      - "docker/md-martini/**"
+      - "docker/calvados/**"
+      - "docker/md-run/**"
       - ".github/workflows/containers.yml"
   workflow_dispatch:
 
@@ -34,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [pykvfinder, autodock]
+        image: [pykvfinder, autodock, md-build, md-martini, calvados, md-run]
     steps:
       - uses: actions/checkout@v4
 

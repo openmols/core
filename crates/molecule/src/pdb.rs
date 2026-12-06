@@ -149,6 +149,137 @@ fn block_coordinates(block: &str) -> Vec<Vec3> {
         .collect()
 }
 
+/// Traversal shared by the topology pass and the extra-model pass, so atom
+/// order is identical across models.
+fn model_atoms(model: &pdbtbx::Model) -> impl Iterator<Item = &pdbtbx::Atom> {
+    model.chains().flat_map(|chain| {
+        chain
+            .residues()
+            .filter_map(|r| r.conformers().next())
+            .flat_map(|c| c.atoms())
+    })
+}
+
+/// The atoms of a parsed file's first model, residue by residue.
+fn structure_from(pdb: &pdbtbx::PDB) -> Structure {
+    let mut structure = Structure {
+        name: pdb.identifier.clone().unwrap_or_default(),
+        ..Default::default()
+    };
+
+    let Some(model) = pdb.model(0) else {
+        return structure;
+    };
+
+    for chain in model.chains() {
+        for residue in chain.residues() {
+            // Keep only the first alternate conformer of each residue.
+            let Some(conformer) = residue.conformers().next() else {
+                continue;
+            };
+            let (number, insertion_code) = residue.id();
+            let residue_index = structure.residues.len() as u32;
+            let first_atom = structure.atoms.len() as u32;
+            structure.residues.push(Residue {
+                name: conformer.name().to_string(),
+                number,
+                insertion_code: insertion_code.map(str::to_string),
+                chain: chain.id().to_string(),
+                atoms: first_atom..first_atom,
+            });
+            for atom in conformer.atoms() {
+                let (x, y, z) = atom.pos();
+                let element = atom
+                    .element()
+                    .map(|e| Element::from_symbol(e.symbol()))
+                    .filter(|e| *e != Element::UNKNOWN)
+                    .unwrap_or_else(|| Element::guess_from_atom_name(atom.name()));
+                structure.atoms.push(Atom {
+                    name: atom.name().to_string(),
+                    element,
+                    position: Vec3::new(x as f32, y as f32, z as f32),
+                    residue: residue_index,
+                    hetero: atom.hetero(),
+                    serial: atom.serial_number(),
+                    b_factor: atom.b_factor() as f32,
+                });
+            }
+            structure.residues[residue_index as usize].atoms.end = structure.atoms.len() as u32;
+        }
+    }
+    structure
+}
+
+/// Split a multi-model PDB into one standalone text per model, each with the
+/// lines that precede the first `MODEL`. `None` unless there are two or more.
+fn split_models(text: &str) -> Option<Vec<String>> {
+    let mut preamble = String::new();
+    let mut models: Vec<String> = Vec::new();
+    let mut current: Option<String> = None;
+    for line in text.lines() {
+        if line.starts_with("MODEL") {
+            current = Some(String::new());
+        } else if line.starts_with("ENDMDL") {
+            if let Some(model) = current.take() {
+                models.push(model);
+            }
+        } else if let Some(model) = current.as_mut() {
+            model.push_str(line);
+            model.push('\n');
+        } else if models.is_empty() {
+            preamble.push_str(line);
+            preamble.push('\n');
+        }
+    }
+    (models.len() > 1).then(|| models.into_iter().map(|m| format!("{preamble}{m}END\n")).collect())
+}
+
+/// Read one standalone PDB text with the loose settings used everywhere.
+fn read_text(text: &str) -> std::result::Result<pdbtbx::PDB, String> {
+    let read = std::panic::catch_unwind(|| {
+        ReadOptions::new()
+            .set_format(pdbtbx::Format::Pdb)
+            .set_level(StrictnessLevel::Loose)
+            .read_raw(std::io::BufReader::new(std::io::Cursor::new(text.as_bytes())))
+    })
+    .map_err(|_| "the parser panicked".to_string())?;
+    read.map(|(pdb, _)| pdb)
+        .map_err(|errors| errors.iter().take(3).map(|e| e.to_string()).collect::<Vec<_>>().join("\n"))
+}
+
+/// A multi-model file whose models pdbtbx will not pair up, atom for atom.
+/// This happens when tools write the same hetero atoms with a different chain
+/// id in each model (FRODOCK blanks them). Each model is read on its own
+/// instead, and the models become frames when their atoms line up by position
+/// in the file's own order.
+fn load_models_separately(text: &str) -> Option<Structure> {
+    let models = split_models(text)?;
+    let first = read_text(&models[0]).ok()?;
+    let mut structure = structure_from(&first);
+    if structure.atoms.is_empty() {
+        return None;
+    }
+    let mut frames = vec![structure.atoms.iter().map(|a| a.position).collect::<Vec<_>>()];
+    for model in &models[1..] {
+        let Ok(pdb) = read_text(model) else { continue };
+        let Some(m) = pdb.model(0) else { continue };
+        let positions: Vec<Vec3> = model_atoms(m)
+            .map(|a| {
+                let (x, y, z) = a.pos();
+                Vec3::new(x as f32, y as f32, z as f32)
+            })
+            .collect();
+        if positions.len() == structure.atoms.len() {
+            frames.push(positions);
+        }
+    }
+    if frames.len() > 1 {
+        structure.frames = frames;
+    }
+    structure.bonds = perceive_bonds(&structure.atoms);
+    Some(structure)
+}
+
 pub fn load(path: &Path) -> Result<Structure> {
     let path_str = path.to_string_lossy();
     // mmCIF and compressed files go to pdbtbx untouched; plain PDB text is
@@ -196,70 +327,26 @@ pub fn load(path: &Path) -> Result<Structure> {
             .unwrap_or_else(|| "parser panicked".into());
         anyhow!("failed to read {}: {reason}", path.display())
     })?;
-    let (pdb, _warnings) = read.map_err(|errors| {
-        let msg = errors
-            .iter()
-            .map(|e| e.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        anyhow!("failed to read {}:\n{msg}", path.display())
-    })?;
-
-    let mut structure = Structure {
-        name: pdb.identifier.clone().unwrap_or_default(),
-        ..Default::default()
-    };
-
-    let Some(model) = pdb.model(0) else {
-        return Ok(structure);
-    };
-
-    // Traversal shared by the topology pass and the extra-model pass, so atom
-    // order is identical across models.
-    fn model_atoms(model: &pdbtbx::Model) -> impl Iterator<Item = &pdbtbx::Atom> {
-        model.chains().flat_map(|chain| {
-            chain
-                .residues()
-                .filter_map(|r| r.conformers().next())
-                .flat_map(|c| c.atoms())
-        })
-    }
-
-    for chain in model.chains() {
-        for residue in chain.residues() {
-            // Keep only the first alternate conformer of each residue.
-            let Some(conformer) = residue.conformers().next() else {
-                continue;
-            };
-            let (number, insertion_code) = residue.id();
-            let residue_index = structure.residues.len() as u32;
-            let first_atom = structure.atoms.len() as u32;
-            structure.residues.push(Residue {
-                name: conformer.name().to_string(),
-                number,
-                insertion_code: insertion_code.map(str::to_string),
-                chain: chain.id().to_string(),
-                atoms: first_atom..first_atom,
-            });
-            for atom in conformer.atoms() {
-                let (x, y, z) = atom.pos();
-                let element = atom
-                    .element()
-                    .map(|e| Element::from_symbol(e.symbol()))
-                    .filter(|e| *e != Element::UNKNOWN)
-                    .unwrap_or_else(|| Element::guess_from_atom_name(atom.name()));
-                structure.atoms.push(Atom {
-                    name: atom.name().to_string(),
-                    element,
-                    position: Vec3::new(x as f32, y as f32, z as f32),
-                    residue: residue_index,
-                    hetero: atom.hetero(),
-                    serial: atom.serial_number(),
-                    b_factor: atom.b_factor() as f32,
-                });
+    let (pdb, _warnings) = match read {
+        Ok(ok) => ok,
+        Err(errors) => {
+            // Models that pdbtbx will not pair up are read one by one.
+            if let Some(structure) = padded.as_deref().and_then(load_models_separately) {
+                return Ok(structure);
             }
-            structure.residues[residue_index as usize].atoms.end = structure.atoms.len() as u32;
+            // Thousands of identical lines say nothing more than the first few.
+            let total = errors.len();
+            let mut msg = errors.iter().take(5).map(|e| e.to_string()).collect::<Vec<_>>().join("\n");
+            if total > 5 {
+                msg.push_str(&format!("\n… and {} more problems like these", total - 5));
+            }
+            return Err(anyhow!("failed to read {}:\n{msg}", path.display()));
         }
+    };
+
+    let mut structure = structure_from(&pdb);
+    if structure.atoms.is_empty() {
+        return Ok(structure);
     }
 
     // Further models (NMR ensembles, multi-model trajectories) become frames
@@ -282,6 +369,18 @@ pub fn load(path: &Path) -> Result<Structure> {
         }
     }
 
+    // Models that went missing without an error (pdbtbx drops a model whose
+    // atoms do not line up with the first): read them one by one instead.
+    if let Some(text) = padded.as_deref() {
+        let declared = text.lines().filter(|l| l.starts_with("MODEL")).count();
+        if declared > structure.frame_count()
+            && let Some(better) = load_models_separately(text)
+            && better.frame_count() > structure.frame_count()
+        {
+            return Ok(better);
+        }
+    }
+
     // Conformations that were separated by END records. Blocks whose atom
     // count differs from the first are skipped rather than mangling the
     // topology.
@@ -296,4 +395,51 @@ pub fn load(path: &Path) -> Result<Structure> {
 
     structure.bonds = perceive_bonds(&structure.atoms);
     Ok(structure)
+}
+
+#[cfg(test)]
+mod model_tests {
+    use super::*;
+
+    /// Two models of one protein chain and one ligand whose hetero atoms carry
+    /// a different chain id in the second model, as FRODOCK writes them.
+    const POSES: &str = "MODEL        1
+ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00  0.00           N
+ATOM      2  CA  ALA A   1       1.400   0.000   0.000  1.00  0.00           C
+ATOM      3  C   ALA A   1       2.000   1.300   0.000  1.00  0.00           C
+HETATM    4  O   HOH B 101       5.000   5.000   5.000  1.00  0.00           O
+HETATM    5  C1  LIG B 201       8.000   0.000   0.000  1.00  0.00           C
+ENDMDL
+MODEL        2
+ATOM      1  N   ALA A   1       0.100   0.000   0.000  1.00  0.00           N
+ATOM      2  CA  ALA A   1       1.500   0.000   0.000  1.00  0.00           C
+ATOM      3  C   ALA A   1       2.100   1.300   0.000  1.00  0.00           C
+HETATM    4  O   HOH   101       5.100   5.000   5.000  1.00  0.00           O
+HETATM    5  C1  LIG   201       8.100   0.000   0.000  1.00  0.00           C
+ENDMDL
+END
+";
+
+    #[test]
+    fn splits_models_and_keeps_the_header() {
+        let parts = split_models(&format!("HEADER x\n{POSES}")).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0].starts_with("HEADER x\n") && parts[1].starts_with("HEADER x\n"));
+        assert_eq!(parts[1].lines().filter(|l| l.starts_with("ATOM") || l.starts_with("HETATM")).count(), 5);
+        assert!(split_models("ATOM      1  N   ALA A   1       0.0   0.0   0.0\n").is_none());
+    }
+
+    #[test]
+    fn models_pdbtbx_cannot_pair_still_load_as_frames() {
+        let dir = std::env::temp_dir().join("openmols-models-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("poses.pdb");
+        std::fs::write(&path, POSES).unwrap();
+        let s = load(&path).unwrap();
+        assert_eq!(load_models_separately(POSES).unwrap().frame_count(), 2, "the fallback reads each model on its own");
+        assert_eq!(s.frame_count(), 2, "both models are kept as frames");
+        // The second model's coordinates are the second frame, in the same atom order.
+        assert!((s.frames[1][0].x - 0.1).abs() < 1e-4 && (s.frames[0][0].x - 0.0).abs() < 1e-4);
+        assert!((s.frames[1][4].x - 8.1).abs() < 1e-4);
+    }
 }
