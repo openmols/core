@@ -288,12 +288,15 @@ impl Workspace {
             std::thread::spawn(move || {
                 let version = jobs::docker_version().map_err(|e| format!("{e:#}"));
                 let resources = if version.is_ok() { jobs::docker_resources().ok() } else { None };
-                let _ = tx.send((version, resources));
+                // Only a running Docker can say whether it reaches the GPU.
+                let gpu = version.is_ok().then(jobs::gpu::detect);
+                let _ = tx.send((version, resources, gpu));
             });
-            if let Ok((result, resources)) = rx.await {
+            if let Ok((result, resources, gpu)) = rx.await {
                 this.update(cx, |this, cx| {
                     this.docker = Some(result);
                     this.docker_resources = resources;
+                    this.gpu = gpu;
                     cx.notify();
                 })
                 .ok();
@@ -308,6 +311,17 @@ impl Workspace {
         let (tx, rx) = oneshot::channel();
         // Images built from software the user supplies need its folder.
         let context = spec.image.needs_context.then(|| self.config.frodock_dir.clone()).flatten();
+        // A GPU image runs with --gpus all only where Docker can use the GPU.
+        let mut spec = spec;
+        if spec.image.gpu
+            && let Some(gpu @ jobs::gpu::Gpu::Unavailable(_)) = &self.gpu
+        {
+            spec.image.gpu = false;
+            let note = gpu.describe();
+            std::fs::create_dir_all(spec.host_dir()).ok();
+            std::fs::write(spec.host_dir().join("gpu.txt"), &note).ok();
+            self.status = Some(format!("Job {id}: {note}"));
+        }
         if let Some(project) = &self.project {
             project.set_job_status(id, "running", None).ok();
         }
@@ -325,7 +339,18 @@ impl Workspace {
                             &worker_spec.host_dir().join("build.log"),
                         )?;
                     }
-                    jobs::run(&worker_spec)
+                    let code = jobs::run(&worker_spec)?;
+                    // Not detected yet (or Docker changed): if Docker refused the GPU, run on the CPU.
+                    if code != 0 && worker_spec.image.gpu {
+                        let log = std::fs::read_to_string(worker_spec.log_path()).unwrap_or_default();
+                        if let Some(why) = jobs::gpu::driver_error(&log) {
+                            let mut cpu = worker_spec.clone();
+                            cpu.image.gpu = false;
+                            std::fs::write(cpu.host_dir().join("gpu.txt"), format!("no GPU for Docker: {why}; ran on the CPU")).ok();
+                            return jobs::run(&cpu);
+                        }
+                    }
+                    Ok(code)
                 })();
                 let _ = done_tx.send(result);
             });

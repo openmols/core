@@ -30,15 +30,19 @@ class Progress:
     def __init__(self, total_ns):
         self.total_ns = total_ns
         self.started = time.time()
+        self.dynamics = None  # (time, ns) when dynamics began
         self.data = {"phase": "starting", "done_ns": 0.0, "total_ns": total_ns, "ns_per_day": None,
                      "eta_s": None, "platform": None}
 
     def update(self, **fields):
         self.data.update(fields)
         done = self.data["done_ns"]
-        elapsed = time.time() - self.started
-        if done > 0 and elapsed > 0:
-            rate = done / elapsed * 86400
+        # Speed counts dynamics only: minimisation (or a sleeping laptop before it) is not ns/day.
+        if self.data["phase"] in ("equilibrating", "production") and self.dynamics is None:
+            self.dynamics = (time.time(), done)
+        elapsed = time.time() - self.dynamics[0] if self.dynamics else 0
+        if self.dynamics and done > self.dynamics[1] and elapsed > 0:
+            rate = (done - self.dynamics[1]) / elapsed * 86400
             self.data["ns_per_day"] = round(rate, 2)
             self.data["eta_s"] = round((self.total_ns - done) / rate * 86400)
         tmp = PROGRESS_FILE + ".tmp"

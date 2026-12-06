@@ -15,6 +15,7 @@ pub mod rosetta;
 pub mod frodock;
 pub mod kvfinder;
 pub mod md;
+pub mod gpu;
 
 use anyhow::{Context, Result, bail};
 use std::fs::File;
@@ -144,7 +145,7 @@ pub fn tool(name: &str) -> Option<&'static ToolImage> {
     TOOLS.iter().chain(THIRD_PARTY).find(|t| t.tool == name)
 }
 
-fn docker() -> Command {
+pub(crate) fn docker() -> Command {
     let mut cmd = Command::new("docker");
     #[cfg(windows)]
     {

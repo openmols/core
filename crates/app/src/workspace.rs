@@ -66,6 +66,8 @@ pub struct Workspace {
     pub(crate) docker: Option<Result<String, String>>,
     /// CPUs and memory (MB) Docker gives its containers.
     pub(crate) docker_resources: Option<(u32, u32)>,
+    /// Whether Docker can use an NVIDIA GPU; `None` until checked.
+    pub(crate) gpu: Option<jobs::gpu::Gpu>,
     /// The assistant asked for the docking dialog to be opened prefilled.
     pub(crate) dock_request: Option<crate::dock_proteins::DockRequest>,
     /// Docking waiting for its rigid search to finish, by FRODOCK job.
@@ -245,6 +247,7 @@ overlap 0.6")
             status: None,
             docker: None,
             docker_resources: None,
+            gpu: None,
             dock_request: None,
             hybrid: HashMap::new(),
             next_plan: None,

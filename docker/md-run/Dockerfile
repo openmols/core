@@ -1,7 +1,8 @@
 # Runs the systems openmols builds: OpenMM and GROMACS with CUDA (CPU fallback),
 # martini_openmm for Martini on OpenMM, CALVADOS, and mdtraj to write the
 # trajectories the app reads. The GPU needs the NVIDIA container toolkit on the
-# host; without it everything runs on the CPU.
+# host; without it everything runs on the CPU. CUDA 12.9 (GROMACS 2025.3+ builds)
+# needs an NVIDIA driver of 525 or newer.
 # Cite: Eastman et al. 2024 J Phys Chem B 128:109 (OpenMM 8);
 #       Abraham et al. 2015 SoftwareX 1:19 (GROMACS).
 FROM mambaorg/micromamba:1.5.10
@@ -9,8 +10,8 @@ LABEL org.opencontainers.image.source="https://github.com/openmols/core" \
       org.opencontainers.image.description="OpenMM and GROMACS with CUDA, martini_openmm, CALVADOS and mdtraj to run MD systems for openmols" \
       org.opencontainers.image.licenses="MIT AND LGPL-2.1 AND GPL-3.0 AND BSD-3-Clause"
 USER root
-ENV CONDA_OVERRIDE_CUDA="12.4"
-RUN micromamba install -y -n base -c conda-forge python=3.11 "openmm>=8.2" "cuda-version=12.4" "gromacs=*=nompi_cuda*" \
+ENV CONDA_OVERRIDE_CUDA="12.9"
+RUN micromamba install -y -n base -c conda-forge python=3.11 "openmm>=8.2" "cuda-version=12.9" "gromacs=*=nompi_cuda*" \
         mdtraj parmed numpy scipy pandas pyyaml biopython numba pip git curl \
     && micromamba clean -a -y
 ENV PATH="/opt/conda/bin:${PATH}"

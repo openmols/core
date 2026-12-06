@@ -244,7 +244,12 @@ impl Workspace {
             timestep_fs: args["timestep_fs"].as_f64().map(|t| t as f32).unwrap_or(timestep),
         };
         let warnings = run.check()?;
-        let gpu = args["gpu"].as_bool().unwrap_or(true);
+        // Default: the GPU when Docker was found able to use one (or before the check
+        // ends: run_job falls back to the CPU if Docker refuses it).
+        let gpu = args["gpu"].as_bool().unwrap_or_else(|| self.gpu.as_ref().is_none_or(|g| g.usable()));
+        if gpu && let Some(jobs::gpu::Gpu::Unavailable(why)) = &self.gpu {
+            bail!("no GPU for Docker here ({why}): run with gpu false to use the CPU");
+        }
         let wait = args["wait"].as_bool().unwrap_or(false);
 
         let job = project.create_job(md::RUN_TOOL, &json!({ "build_job": build_id, "run": run, "gpu": gpu }))?;

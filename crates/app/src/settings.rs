@@ -459,7 +459,7 @@ impl SettingsView {
     }
 
     fn render_tools(&mut self, cx: &mut Context<Self>) -> gpui::Div {
-        let (docker, frodock, rosetta, fragments) = self
+        let (docker, gpu, frodock, rosetta, fragments) = self
             .workspace
             .upgrade()
             .map(|ws| {
@@ -472,7 +472,8 @@ impl SettingsView {
                     (Some(Ok(v)), None) => format!("Docker {v} ✓"),
                     (Some(Err(e)), _) => format!("unavailable: {e}"),
                 };
-                (docker, ws.config.frodock_dir.clone(), ws.licence_accepted("rosetta"), ws.config.fragments_dir.clone())
+                let gpu = ws.gpu.as_ref().map(|g| g.describe()).unwrap_or_default();
+                (docker, gpu, ws.config.frodock_dir.clone(), ws.licence_accepted("rosetta"), ws.config.fragments_dir.clone())
             })
             .unwrap_or_default();
         let workspace_licence = self.workspace.clone();
@@ -485,6 +486,7 @@ impl SettingsView {
             .gap_2()
             .child(Self::label("Docker"))
             .child(div().text_sm().child(docker))
+            .when(!gpu.is_empty(), |d| d.child(div().text_sm().child(gpu)))
             .child(
                 Button::new("settings-recheck-docker").tooltip("Check whether Docker is running")
                     .label("Check again")
