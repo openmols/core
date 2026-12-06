@@ -145,11 +145,72 @@ pub fn format_entry(e: &Entry) -> String {
     out
 }
 
+/// Which UniProt protein a chain of an entry holds, from SIFTS (PDBe).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ChainProtein {
+    /// The author's chain id, as the file has it.
+    pub chain: String,
+    pub accession: String,
+    /// `ANDR_HUMAN`.
+    pub name: String,
+    /// The stretch of the UniProt sequence the chain covers.
+    pub unp_start: Option<u64>,
+    pub unp_end: Option<u64>,
+}
+
+/// The chains of `id` and their UniProt proteins, by chain.
+pub fn parse_sifts(json: &str, id: &str) -> Result<Vec<ChainProtein>> {
+    let v: Value = serde_json::from_str(json).context("PDBe's answer is not JSON")?;
+    let entry = v.get(id.to_lowercase()).or_else(|| v.as_object().and_then(|o| o.values().next())).context("PDBe's answer names no entry")?;
+    let mut out: Vec<ChainProtein> = Vec::new();
+    for (accession, protein) in entry["UniProt"].as_object().into_iter().flatten() {
+        let name = protein["identifier"].as_str().or_else(|| protein["name"].as_str()).unwrap_or_default();
+        for m in protein["mappings"].as_array().into_iter().flatten() {
+            let Some(chain) = m["chain_id"].as_str() else { continue };
+            if out.iter().any(|c| c.chain == chain && &c.accession == accession) {
+                continue;
+            }
+            out.push(ChainProtein {
+                chain: chain.to_string(),
+                accession: accession.clone(),
+                name: name.to_string(),
+                unp_start: m["unp_start"].as_u64(),
+                unp_end: m["unp_end"].as_u64(),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.chain.cmp(&b.chain).then_with(|| a.accession.cmp(&b.accession)));
+    Ok(out)
+}
+
+/// UniProt proteins of an entry's chains (SIFTS, at PDBe). Only the id is sent.
+pub fn uniprot_for_chains(id: &str) -> Result<Vec<ChainProtein>> {
+    let id = id.trim().to_lowercase();
+    if !is_pdb_id(&id) {
+        bail!("'{id}' is not a PDB id (four characters, like 1HSG)");
+    }
+    let json = get_json(&format!("https://www.ebi.ac.uk/pdbe/api/mappings/uniprot/{id}"))?;
+    parse_sifts(&json.to_string(), &id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const ENTRY: &str = include_str!("../tests/fixtures/rcsb_entry.json");
+    /// SIFTS for 2AM9, the androgen receptor's ligand-binding domain.
+    const SIFTS: &str = include_str!("../tests/fixtures/pdbe_sifts_uniprot.json");
+
+    #[test]
+    fn maps_chains_to_uniprot() {
+        let chains = parse_sifts(SIFTS, "2AM9").unwrap();
+        assert_eq!(chains.len(), 1);
+        let c = &chains[0];
+        assert_eq!((c.chain.as_str(), c.accession.as_str(), c.name.as_str()), ("A", "P10275", "ANDR_HUMAN"));
+        assert_eq!((c.unp_start, c.unp_end), (Some(655), Some(920)));
+        assert!(parse_sifts("{}", "2am9").is_err());
+        assert!(uniprot_for_chains("nope").is_err());
+    }
 
     #[test]
     fn reads_an_entry() {

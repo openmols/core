@@ -116,7 +116,7 @@ async fn fetch_url(workspace: &WeakEntity<Workspace>, args: &Value, cx: &mut gpu
 }
 
 /// Run a blocking closure on its own thread and await the result.
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = futures::channel::oneshot::channel();
     std::thread::spawn(move || {
         let _ = tx.send(f());
@@ -170,40 +170,67 @@ pub(crate) async fn call_tool(
             if accession.is_empty() {
                 return Err(anyhow::anyhow!("accession is required: a UniProt accession such as Q9BYF1 (search_uniprot finds one)"));
             }
-            let found = blocking(move || {
-                let p = sources::alphafold::prediction(&accession)?;
-                let pdb = sources::alphafold::download(&p)?;
-                Ok::<_, anyhow::Error>((p, pdb))
-            })
-            .await;
-            match found {
-                Ok((p, pdb)) => workspace
-                    .update(cx, |ws, cx| ws.add_alphafold_model(&p, &pdb, cx))
-                    .unwrap_or_else(|_| Err(closed())),
-                Err(e) => Err(e),
-            }
+            fetch_alphafold_into(workspace, &accession, cx).await.map(|(text, _)| text)
         }
+        "string_network" => crate::network_tools::string_network(workspace, args, cx).await,
+        "string_edge" => crate::network_tools::string_edge(workspace, args, cx).await,
+        "load_network_proteins" => crate::network_tools::load_network_proteins(workspace, args, cx).await,
         "fetch_url" => fetch_url(workspace, args, cx).await,
         n if crate::search_tools::SEARCH_TOOLS.contains(&n) => {
             let (name, args) = (n.to_string(), args.clone());
             blocking(move || crate::search_tools::run_search(&name, &args)).await
         }
+        "build_md_system" => await_job(workspace.update(cx, |ws, cx| ws.start_build_md_tool(args, cx)).unwrap_or_else(|_| Err(closed()))).await,
+        "run_md" => match workspace.update(cx, |ws, cx| ws.start_run_md_tool(args, cx)).unwrap_or_else(|_| Err(closed())) {
+            Ok(crate::md_tools::Started::Wait(rx)) => await_job(Ok(rx)).await,
+            Ok(crate::md_tools::Started::Background(text)) => Ok(text),
+            Err(e) => Err(e),
+        },
         "add_molecule" => await_job(workspace.update(cx, |ws, cx| ws.start_add_molecule_tool(args, cx)).unwrap_or_else(|_| Err(closed()))).await,
         "fetch_pdb" => {
             let id = args["pdb_id"].as_str().unwrap_or_default().to_string();
             if id.trim().is_empty() {
                 return Err(anyhow::anyhow!("pdb_id is required: a 4-character PDB id such as 1HSG"));
             }
-            let download_id = id.clone();
-            match blocking(move || tools::download_pdb(&download_id)).await {
-                Ok((bytes, extension)) => workspace
-                    .update(cx, |ws, cx| ws.add_downloaded_structure(&id, &bytes, extension, cx))
-                    .unwrap_or_else(|_| Err(closed())),
-                Err(e) => Err(e),
-            }
+            fetch_pdb_into(workspace, &id, None, cx).await.map(|(text, _)| text)
         }
         _ => workspace.update(cx, |ws, cx| ws.run_tool(name, args, cx)).unwrap_or_else(|_| Err(closed())),
     }
+}
+
+/// Download a PDB entry off the UI thread, then keep it in the project and add
+/// it to the scene. `label` names it (default: the id). Returns the report and
+/// the new structure's id.
+pub(crate) async fn fetch_pdb_into(
+    workspace: &WeakEntity<Workspace>,
+    pdb_id: &str,
+    label: Option<&str>,
+    cx: &mut gpui::AsyncApp,
+) -> anyhow::Result<(String, project::Id)> {
+    let download_id = pdb_id.to_string();
+    let (bytes, extension) = blocking(move || tools::download_pdb(&download_id)).await?;
+    workspace
+        .update(cx, |ws, cx| ws.add_downloaded_structure(pdb_id, &bytes, extension, label, cx))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("workspace closed")))
+}
+
+/// The AlphaFold model of a UniProt accession, downloaded off the UI thread,
+/// kept in the project and added to the scene.
+pub(crate) async fn fetch_alphafold_into(
+    workspace: &WeakEntity<Workspace>,
+    accession: &str,
+    cx: &mut gpui::AsyncApp,
+) -> anyhow::Result<(String, project::Id)> {
+    let accession = accession.to_string();
+    let (p, pdb) = blocking(move || {
+        let p = sources::alphafold::prediction(&accession)?;
+        let pdb = sources::alphafold::download(&p)?;
+        Ok::<_, anyhow::Error>((p, pdb))
+    })
+    .await?;
+    workspace
+        .update(cx, |ws, cx| ws.add_alphafold_model(&p, &pdb, cx))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("workspace closed")))
 }
 
 impl ChatPanel {

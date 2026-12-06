@@ -5,6 +5,7 @@ use crate::action_bar::BarMenu;
 use crate::chat::ChatPanel;
 use crate::config::{Config, LeftTab};
 use crate::links;
+use crate::network_view::{NetworkEvent, NetworkView, Selection};
 use crate::jobs_ui::{CavityResults, DockSetup, DockingResults, EnsemblePockets, ResultRef};
 use crate::tools;
 use crate::viewer::{EntityState, ViewState, Viewer, ViewerEvent};
@@ -34,6 +35,10 @@ const SIDE_MAX: f32 = 720.0;
 pub struct Workspace {
     pub viewer: Entity<Viewer>,
     pub chat: Entity<ChatPanel>,
+    /// The Network tab: STRING interaction networks.
+    pub(crate) network: Entity<NetworkView>,
+    /// The centre shows the Network tab instead of the 3D view.
+    pub(crate) centre_network: bool,
     pub project: Option<Project>,
     pub config: Config,
     new_project_name: Entity<InputState>,
@@ -179,6 +184,7 @@ fn list_row(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, acti
 impl Workspace {
     pub fn new(initial: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let viewer = cx.new(Viewer::new);
+        let network = cx.new(|_| NetworkView::new());
         let weak = cx.entity().downgrade();
         let chat = cx.new(|cx| ChatPanel::new(weak, window, cx));
         let new_project_name = cx.new(|cx| InputState::new(window, cx).placeholder("New project name"));
@@ -208,6 +214,10 @@ overlap 0.6")
                 }
                 cx.notify();
             }),
+            cx.subscribe(&network, |this, _, event: &NetworkEvent, cx| match event {
+                NetworkEvent::LoadPartner(id, name) => this.load_partner_from_view(*id, name.clone(), cx),
+                NetworkEvent::Open(id) => this.show_network(*id, None, cx),
+            }),
             cx.subscribe_in(&new_project_name, window, |this, _, event: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
                     this.create_project(window, cx);
@@ -217,6 +227,8 @@ overlap 0.6")
         let mut this = Self {
             viewer,
             chat,
+            network,
+            centre_network: false,
             project: None,
             config: Config::load(),
             new_project_name,
@@ -330,6 +342,9 @@ overlap 0.6")
         self.restore_docking_results();
         self.restore_ensemble_results(cx);
         self.viewer.update(cx, |v, cx| v.clear(cx));
+        self.centre_network = false;
+        self.network.update(cx, |n, cx| n.clear(cx));
+        self.refresh_networks(cx);
         if let Some(id) = first {
             self.load_structure(id, cx).ok();
         }
@@ -349,6 +364,37 @@ overlap 0.6")
             .unwrap_or_default();
         self.chat
             .update(cx, |c, cx| c.show_conversation(conversation, messages, cx));
+        cx.notify();
+    }
+
+    // -------------------------------------------------------------- networks
+
+    /// Tell the Network tab which networks the project holds.
+    pub(crate) fn refresh_networks(&mut self, cx: &mut Context<Self>) {
+        let list: Vec<(Id, String)> = self
+            .project
+            .as_ref()
+            .and_then(|p| p.networks().ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|n| (n.id, n.title))
+            .collect();
+        self.network.update(cx, |v, cx| v.set_networks(list, cx));
+    }
+
+    /// Show a stored network in the Network tab and bring the tab forward.
+    pub(crate) fn show_network(&mut self, id: Id, selection: Option<Selection>, cx: &mut Context<Self>) {
+        self.refresh_networks(cx);
+        let Some(entry) = self.project.as_ref().and_then(|p| p.network(id).ok().flatten()) else {
+            return;
+        };
+        match serde_json::from_value::<sources::string::Network>(entry.data) {
+            Ok(net) => {
+                self.network.update(cx, |v, cx| v.show(entry.id, entry.title, net, selection, cx));
+                self.centre_network = true;
+            }
+            Err(e) => self.status = Some(format!("network {id} cannot be read: {e}")),
+        }
         cx.notify();
     }
 
@@ -1446,6 +1492,34 @@ impl Render for Workspace {
         let toggle = |id: &'static str, label: &'static str, tip: &'static str| {
             Button::new(id).label(label).tooltip(tip).ghost().xsmall()
         };
+        let has_networks = self.network.read(cx).has_networks();
+        if !has_networks {
+            self.centre_network = false;
+        }
+        let tab = |id: &'static str, label: &'static str, tip: &'static str, on: bool| {
+            use gpui_component::Selectable as _;
+            Button::new(id).label(label).tooltip(tip).ghost().xsmall().selected(on)
+        };
+        let centre_tabs = has_networks.then(|| {
+            div()
+                .flex()
+                .gap_1()
+                .child(tab("centre-3d", "3D", "The 3D view", !self.centre_network).on_click(cx.listener(|this, _, _, cx| {
+                    this.centre_network = false;
+                    cx.notify();
+                })))
+                .child(tab("centre-network", "Network", "Interaction networks from STRING", self.centre_network).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        if this.network.read(cx).current_id().is_none()
+                            && let Some(latest) = this.project.as_ref().and_then(|p| p.latest_network().ok().flatten())
+                        {
+                            this.show_network(latest.id, None, cx);
+                        }
+                        this.centre_network = true;
+                        cx.notify();
+                    }),
+                ))
+        });
         let toolbar = div()
             .absolute()
             .top_2()
@@ -1453,17 +1527,24 @@ impl Render for Workspace {
             .right_2()
             .flex()
             .justify_between()
-            .child(div().occlude().child(
-                toggle(
-                    "toggle-left",
-                    if self.left_open { "◀ Hide panel" } else { "▶ Show panel" },
-                    "The left panel: project, scene, jobs, results, measure and views",
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.left_open = !this.left_open;
-                    cx.notify();
-                })),
-            ))
+            .child(
+                div()
+                    .occlude()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        toggle(
+                            "toggle-left",
+                            if self.left_open { "◀ Hide panel" } else { "▶ Show panel" },
+                            "The left panel: project, scene, jobs, results, measure and views",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.left_open = !this.left_open;
+                            cx.notify();
+                        })),
+                    )
+                    .children(centre_tabs),
+            )
             .child(
                 div()
                     .occlude()
@@ -1495,10 +1576,15 @@ impl Render for Workspace {
                         })),
                     ),
             );
-        let help = self.help_open.then(|| div().absolute().top_10().right_2().child(self.render_help(cx)));
+        let help = (self.help_open && !self.centre_network).then(|| div().absolute().top_10().right_2().child(self.render_help(cx)));
         let action_bar = self
             .render_action_bar(cx)
+            .filter(|_| !self.centre_network)
             .map(|bar| div().absolute().bottom_3().left_2().right_2().flex().justify_center().child(bar));
+        // The 3D view stays mounted under the Network tab, so switching back is instant.
+        let network = self
+            .centre_network
+            .then(|| div().absolute().inset_0().pt_10().bg(rgb(0x14161a)).occlude().child(self.network.clone()));
 
         let left = resizable_panel()
             .size(px(LEFT_WIDTH))
@@ -1518,6 +1604,7 @@ impl Render for Workspace {
                 .relative()
                 .size_full()
                 .child(self.viewer.clone())
+                .children(network)
                 .child(toolbar)
                 .children(action_bar)
                 .children(help),

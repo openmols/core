@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! my-campaign/
-//!   project.db        SQLite: metadata, structures, views, conversations, notes
+//!   project.db        SQLite: metadata, structures, views, conversations, notes,
+//!                     interaction networks
 //!   structures/       copies of every structure added to the project
 //! ```
 //!
@@ -114,6 +115,17 @@ pub struct Note {
     pub created_at: i64,
 }
 
+/// A protein interaction network fetched for the project (from STRING).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct NetworkEntry {
+    pub id: Id,
+    /// What a list shows: `AR · physical · score ≥ 0.700`.
+    pub title: String,
+    /// Application-defined JSON: the proteins and their links.
+    pub data: serde_json::Value,
+    pub created_at: i64,
+}
+
 pub struct Project {
     root: PathBuf,
     db: Connection,
@@ -210,6 +222,13 @@ impl Project {
                  score REAL,
                  score_run TEXT,
                  score_job INTEGER,
+                 created_at INTEGER NOT NULL);
+             -- Interaction networks, newest last. Like edits, created on
+             -- opening an older project.
+             CREATE TABLE IF NOT EXISTS networks(
+                 id INTEGER PRIMARY KEY,
+                 title TEXT NOT NULL,
+                 data TEXT NOT NULL,
                  created_at INTEGER NOT NULL);",
         )?;
         let project = Self {
@@ -632,6 +651,62 @@ impl Project {
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
+
+    // ------------------------------------------------------------ networks
+
+    pub fn add_network(&self, title: &str, data: &serde_json::Value) -> Result<NetworkEntry> {
+        let created_at = now();
+        self.db.execute(
+            "INSERT INTO networks(title, data, created_at) VALUES (?1, ?2, ?3)",
+            params![title, data.to_string(), created_at],
+        )?;
+        Ok(NetworkEntry { id: self.db.last_insert_rowid(), title: title.to_string(), data: data.clone(), created_at })
+    }
+
+    fn network_row(r: &rusqlite::Row) -> rusqlite::Result<NetworkEntry> {
+        let data: String = r.get(2)?;
+        Ok(NetworkEntry {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            data: serde_json::from_str(&data).unwrap_or(serde_json::Value::Null),
+            created_at: r.get(3)?,
+        })
+    }
+
+    /// Every network, oldest first.
+    pub fn networks(&self) -> Result<Vec<NetworkEntry>> {
+        let mut stmt = self.db.prepare("SELECT id, title, data, created_at FROM networks ORDER BY id")?;
+        let rows = stmt.query_map([], Self::network_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn network(&self, id: Id) -> Result<Option<NetworkEntry>> {
+        Ok(self
+            .db
+            .query_row("SELECT id, title, data, created_at FROM networks WHERE id = ?1", [id], Self::network_row)
+            .optional()?)
+    }
+
+    pub fn latest_network(&self) -> Result<Option<NetworkEntry>> {
+        Ok(self
+            .db
+            .query_row("SELECT id, title, data, created_at FROM networks ORDER BY id DESC LIMIT 1", [], Self::network_row)
+            .optional()?)
+    }
+
+    /// Replace a network's data, keeping its title and date.
+    pub fn update_network(&self, id: Id, data: &serde_json::Value) -> Result<()> {
+        let n = self.db.execute("UPDATE networks SET data = ?1 WHERE id = ?2", params![data.to_string(), id])?;
+        if n == 0 {
+            bail!("no network {id} in the project");
+        }
+        Ok(())
+    }
+
+    pub fn delete_network(&self, id: Id) -> Result<()> {
+        self.db.execute("DELETE FROM networks WHERE id = ?1", [id])?;
+        Ok(())
+    }
 }
 
 fn stem(file_name: &str) -> String {
@@ -710,6 +785,27 @@ mod tests {
         let j = p.job(job.id).unwrap().unwrap();
         assert_eq!(j.result.unwrap()["cavities"], 2);
         assert!(j.finished_at.is_some());
+    }
+
+    #[test]
+    fn networks_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("net");
+        let p = Project::create(&root, "net").unwrap();
+        assert!(p.latest_network().unwrap().is_none());
+        let a = p.add_network("AR · functional", &json!({"query": "9606.ENSP00000363822", "nodes": []})).unwrap();
+        let b = p.add_network("AR · physical", &json!({"query": "9606.ENSP00000363822"})).unwrap();
+        drop(p);
+        let p = Project::open(&root).unwrap();
+        assert_eq!(p.networks().unwrap().iter().map(|n| n.id).collect::<Vec<_>>(), [a.id, b.id]);
+        assert_eq!(p.latest_network().unwrap().unwrap().title, "AR · physical");
+        assert_eq!(p.network(a.id).unwrap().unwrap().data["query"], "9606.ENSP00000363822");
+        p.update_network(a.id, &json!({"query": "changed"})).unwrap();
+        assert_eq!(p.network(a.id).unwrap().unwrap().data["query"], "changed");
+        assert!(p.update_network(999, &json!({})).is_err());
+        p.delete_network(b.id).unwrap();
+        assert_eq!(p.latest_network().unwrap().unwrap().id, a.id);
+        assert!(p.network(b.id).unwrap().is_none());
     }
 
     /// Growing a ligand records where each version came from.

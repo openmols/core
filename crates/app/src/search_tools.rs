@@ -196,7 +196,7 @@ pub fn run_search(name: &str, args: &Value) -> Result<String> {
 
 impl Workspace {
     /// Last step of `fetch_alphafold`: keep the model in the project and show it.
-    pub fn add_alphafold_model(&mut self, p: &alphafold::Prediction, pdb: &str, cx: &mut Context<Self>) -> Result<String> {
+    pub fn add_alphafold_model(&mut self, p: &alphafold::Prediction, pdb: &str, cx: &mut Context<Self>) -> Result<(String, project::Id)> {
         let project = self.project.as_ref().context("no project is open: ask the user to create one first")?;
         let label = p.gene.clone().unwrap_or_else(|| p.accession.clone());
         let entry = project.add_structure_bytes(
@@ -208,7 +208,7 @@ impl Workspace {
         let index = self.add_structure_to_scene(entry.id, cx)?;
         let v = self.viewer.read(cx);
         let s = &v.entities()[index].structure;
-        Ok(format!(
+        let text = format!(
             "added the AlphaFold model of {} ({}) as structure id={} and to the scene as the active entity.\n\
              {} residues; mean pLDDT {}: {}. The per-residue confidence is in the B-factor column; regions below 50 are usually disordered, \
              so a docking site or interface there should not be trusted.",
@@ -218,7 +218,8 @@ impl Workspace {
             s.residues.len(),
             p.mean_plddt.map_or("unknown".to_string(), |x| format!("{x:.1}")),
             p.mean_plddt.map_or("no confidence given", alphafold::confidence_words)
-        ))
+        );
+        Ok((text, entry.id))
     }
 }
 

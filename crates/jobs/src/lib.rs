@@ -14,6 +14,7 @@ pub mod molbuild;
 pub mod rosetta;
 pub mod frodock;
 pub mod kvfinder;
+pub mod md;
 
 use anyhow::{Context, Result, bail};
 use std::fs::File;
@@ -134,7 +135,7 @@ pub const ROSETTA: ToolImage = ToolImage {
 };
 
 /// Images openmols builds and publishes itself.
-pub const TOOLS: &[ToolImage] = &[PYKVFINDER, FRODOCK, AUTODOCK];
+pub const TOOLS: &[ToolImage] = &[PYKVFINDER, FRODOCK, AUTODOCK, md::MD_BUILD, md::MD_MARTINI, md::CALVADOS, md::MD_RUN];
 
 /// Images published by others, pulled from their registry, never ours.
 pub const THIRD_PARTY: &[ToolImage] = &[ROSETTA];

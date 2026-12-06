@@ -1,6 +1,6 @@
 //! Public databases the assistant can search: PubMed (literature), ChEMBL
-//! (molecules and measured activities), UniProt (proteins) and the AlphaFold
-//! database (predicted structures).
+//! (molecules and measured activities), UniProt (proteins), the AlphaFold
+//! database (predicted structures) and STRING (protein associations).
 //!
 //! Each module has a pure `parse_*` over the service's real response (tested on
 //! captured files in `tests/fixtures/`) and a thin blocking wrapper that makes
@@ -17,6 +17,7 @@ pub mod http;
 pub mod links;
 pub mod pubmed;
 pub mod rcsb;
+pub mod string;
 pub mod uniprot;
 pub mod web;
 

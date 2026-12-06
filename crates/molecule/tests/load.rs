@@ -245,3 +245,39 @@ fn reflection_cifs_are_refused_with_the_model_to_fetch() {
     assert!(!molecule::is_reflection_cif("_reflns.d_resolution_high 1.9\n_atom_site.Cartn_x\n"));
     assert!(molecule::is_reflection_cif("loop_\n_refln.index_h\n_refln.index_k\n"));
 }
+
+#[test]
+fn reads_a_dcd_trajectory_onto_its_topology() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    // Written by mdtraj (OpenMM's layout, with a unit cell): 3 frames of 12 LC3B atoms.
+    let header = molecule::dcd::header(&dir.join("md_tiny.dcd")).unwrap();
+    assert_eq!((header.atoms, header.frames, header.unit_cell), (12, 3, true));
+    let s = molecule::Structure::load_trajectory(dir.join("md_tiny.pdb"), dir.join("md_tiny.dcd"), 100).unwrap();
+    assert_eq!(s.frame_count(), 3);
+    let close = |a: glam::Vec3, b: [f32; 3]| (a - glam::Vec3::from(b)).length() < 1e-3;
+    assert!(close(s.frames[0][0], [60.712, 46.814, 23.394]), "{:?}", s.frames[0][0]);
+    assert!(close(s.frames[2][11], [62.486, 44.757, 25.558]), "{:?}", s.frames[2][11]);
+    assert!(close(s.atoms[0].position, [60.712, 46.814, 23.394]));
+    // A stride keeps every other frame; a cap stops early.
+    let (_, every_other) = molecule::dcd::read(&dir.join("md_tiny.dcd"), molecule::dcd::Selection { stride: 2, max_frames: 10 }).unwrap();
+    assert_eq!(every_other.len(), 2);
+    assert!(close(every_other[1][11], [62.486, 44.757, 25.558]));
+    let s = molecule::Structure::load_trajectory(dir.join("md_tiny.pdb"), dir.join("md_tiny.dcd"), 1).unwrap();
+    assert_eq!(s.frame_count(), 1);
+    // A topology of another size is refused, naming both.
+    let err = molecule::Structure::load_trajectory(dir.join("cavities_1hsg.pdb"), dir.join("md_tiny.dcd"), 10).unwrap_err();
+    assert!(err.to_string().contains("not the same system"), "{err}");
+}
+
+#[test]
+fn a_dcd_beside_its_pdb_opens_as_frames() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let dir = std::env::temp_dir().join(format!("openmols-dcd-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(fixtures.join("md_tiny.pdb"), dir.join("run.pdb")).unwrap();
+    assert_eq!(molecule::Structure::load(dir.join("run.pdb")).unwrap().frame_count(), 1);
+    std::fs::copy(fixtures.join("md_tiny.dcd"), dir.join("run.dcd")).unwrap();
+    let s = molecule::Structure::load(dir.join("run.pdb")).unwrap();
+    assert_eq!(s.frame_count(), 3);
+    std::fs::remove_dir_all(&dir).ok();
+}

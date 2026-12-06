@@ -5,6 +5,7 @@
 //! (Vina) and MD (OpenMM/GROMACS) wrappers can produce and consume it later.
 
 mod bonds;
+pub mod dcd;
 pub mod element;
 mod pdb;
 pub mod sdf;
@@ -163,6 +164,10 @@ fn refuse_reflection_cif(path: &Path) -> Result<()> {
     )
 }
 
+/// Frames kept from a trajectory opened beside its topology: longer ones are
+/// thinned by a stride (at most about 1.2 GB for 50 000 atoms).
+pub const TRAJECTORY_MAX_FRAMES: usize = 2_000;
+
 impl Structure {
     /// Load a structure, choosing the parser from the file extension.
     ///
@@ -200,12 +205,51 @@ impl Structure {
             );
         };
         structure.secondary = secondary::assign(&structure);
+        // A trajectory kept beside its topology (`x.pdb` + `x.dcd`) opens as frames.
+        let beside = path.with_extension("dcd");
+        if is_pdb_like(lower) && !compressed && beside.is_file() {
+            let header = dcd::header(&beside)?;
+            anyhow::ensure!(
+                header.atoms == structure.atoms.len(),
+                "{} has {} atoms but its topology {} has {}",
+                beside.display(),
+                header.atoms,
+                path.display(),
+                structure.atoms.len()
+            );
+            let stride = dcd::stride_for(header.frames, TRAJECTORY_MAX_FRAMES);
+            let (_, frames) = dcd::read(&beside, dcd::Selection { stride, max_frames: TRAJECTORY_MAX_FRAMES })?;
+            structure.frames = frames;
+            structure.set_frame(0);
+        }
         if structure.name.is_empty() {
             structure.name = path
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
         }
+        Ok(structure)
+    }
+
+    /// A topology (PDB) with a DCD trajectory's frames on it. Long
+    /// trajectories are thinned to about `max_frames` by a stride.
+    pub fn load_trajectory(topology: impl AsRef<Path>, trajectory: impl AsRef<Path>, max_frames: usize) -> Result<Self> {
+        let (topology, trajectory) = (topology.as_ref(), trajectory.as_ref());
+        let mut structure = Self::load(topology)?;
+        let header = dcd::header(trajectory)?;
+        anyhow::ensure!(
+            header.atoms == structure.atoms.len(),
+            "{} has {} atoms but {} has {}: they are not the same system",
+            trajectory.display(),
+            header.atoms,
+            topology.display(),
+            structure.atoms.len()
+        );
+        let stride = dcd::stride_for(header.frames, max_frames);
+        let (_, frames) = dcd::read(trajectory, dcd::Selection { stride, max_frames })?;
+        anyhow::ensure!(!frames.is_empty(), "{} holds no frames", trajectory.display());
+        structure.frames = frames;
+        structure.set_frame(0);
         Ok(structure)
     }
 

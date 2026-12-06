@@ -27,23 +27,34 @@ pub fn enc(text: &str) -> String {
 }
 
 static NCBI_LAST: Mutex<Option<Instant>> = Mutex::new(None);
+static STRING_LAST: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// Wait so that NCBI requests are at least 350 ms apart.
-fn pace_ncbi() {
-    let mut last = NCBI_LAST.lock().unwrap_or_else(|e| e.into_inner());
+/// Wait so that requests to one service are at least `gap` apart.
+fn pace(last: &Mutex<Option<Instant>>, gap: Duration) {
+    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(at) = *last {
         let since = at.elapsed();
-        if since < Duration::from_millis(350) {
-            std::thread::sleep(Duration::from_millis(350) - since);
+        if since < gap {
+            std::thread::sleep(gap - since);
         }
     }
     *last = Some(Instant::now());
 }
 
+/// The pause a service asks for between requests, if any: NCBI three a
+/// second, STRING one.
+fn pacing(url: &str) -> Option<(&'static Mutex<Option<Instant>>, Duration)> {
+    match host(url) {
+        h if h.ends_with("ncbi.nlm.nih.gov") => Some((&NCBI_LAST, Duration::from_millis(350))),
+        h if h.ends_with("string-db.org") => Some((&STRING_LAST, Duration::from_millis(1000))),
+        _ => None,
+    }
+}
+
 /// GET a URL as text. Retries once on a timeout, 429 or 5xx.
 pub fn get(url: &str) -> Result<String> {
-    if url.contains("ncbi.nlm.nih.gov") {
-        pace_ncbi();
+    if let Some((last, gap)) = pacing(url) {
+        pace(last, gap);
     }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(40)))
@@ -184,6 +195,15 @@ mod tests {
     fn the_client_name_identifies_the_project_only() {
         assert!(CLIENT.starts_with("openmols/") && CLIENT.contains("github.com/openmols/core"));
         assert!(!CLIENT.to_lowercase().contains("pante"));
+    }
+
+    #[test]
+    fn paces_the_services_that_ask_for_it() {
+        assert_eq!(pacing("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi").map(|p| p.1), Some(Duration::from_millis(350)));
+        assert_eq!(pacing("https://string-db.org/api/json/network").map(|p| p.1), Some(Duration::from_millis(1000)));
+        assert!(pacing("https://rest.uniprot.org/uniprotkb/P10275").is_none());
+        // Only the host counts, not a query that mentions a service.
+        assert!(pacing("https://rest.uniprot.org/uniprotkb/search?query=string-db.org").is_none());
     }
 
     #[test]

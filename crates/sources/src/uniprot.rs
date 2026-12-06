@@ -29,6 +29,8 @@ pub struct Hit {
     pub name: String,
     pub genes: Vec<String>,
     pub organism: String,
+    /// NCBI taxon id (`9606` for human), as STRING and AlphaFold take it.
+    pub taxon: Option<u64>,
     pub length: u64,
     /// Swiss-Prot (curated) rather than TrEMBL (automatic).
     pub reviewed: bool,
@@ -142,6 +144,7 @@ fn parse_hit(r: &Value) -> Option<Hit> {
         name,
         genes: r["genes"].as_array().map(|g| g.iter().filter_map(|g| text(&g["geneName"]["value"])).collect()).unwrap_or_default(),
         organism: text(&r["organism"]["scientificName"]).unwrap_or_default(),
+        taxon: r["organism"]["taxonId"].as_u64(),
         length: r["sequence"]["length"].as_u64().unwrap_or(0),
         reviewed: r["entryType"].as_str().is_some_and(|t| t.contains("Swiss-Prot")),
     })
@@ -183,19 +186,7 @@ pub fn parse_entry(json: &str) -> Result<Entry> {
     structures.sort_by(|a, b| {
         a.resolution.unwrap_or(f64::MAX).total_cmp(&b.resolution.unwrap_or(f64::MAX)).then_with(|| a.id.cmp(&b.id))
     });
-    let locations = r["comments"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|c| c["commentType"] == "SUBCELLULAR LOCATION")
-        .flat_map(|c| c["subcellularLocations"].as_array().cloned().unwrap_or_default())
-        .filter_map(|l| text(&l["location"]["value"]))
-        .fold(Vec::new(), |mut all, l| {
-            if !all.contains(&l) {
-                all.push(l);
-            }
-            all
-        });
+    let locations = parse_locations(&r);
     let mut features: Vec<Feature> = r["features"].as_array().into_iter().flatten().filter_map(parse_feature).collect();
     features.sort_by_key(|f| (f.start.unwrap_or(0), f.end.unwrap_or(0)));
     Ok(Entry {
@@ -207,6 +198,69 @@ pub fn parse_entry(json: &str) -> Result<Entry> {
         locations,
         features,
     })
+}
+
+/// An entry's subcellular locations, as UniProt words them
+/// (`Cytoplasmic vesicle, autophagosome membrane`), each once.
+fn parse_locations(r: &Value) -> Vec<String> {
+    r["comments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["commentType"] == "SUBCELLULAR LOCATION")
+        .flat_map(|c| c["subcellularLocations"].as_array().cloned().unwrap_or_default())
+        .filter_map(|l| text(&l["location"]["value"]))
+        .fold(Vec::new(), |mut all, l| {
+            if !all.contains(&l) {
+                all.push(l);
+            }
+            all
+        })
+}
+
+/// The compartment a location belongs to: the part before the first comma,
+/// without a membrane or sub-space qualifier, so a protein on the
+/// mitochondrial outer membrane meets one on the mitochondrial membrane
+/// (`Cytoplasmic vesicle, autophagosome membrane` → `Cytoplasmic vesicle`,
+/// `Mitochondrion outer membrane` → `Mitochondrion`). The cell membrane is
+/// its own compartment.
+pub fn compartment(location: &str) -> &str {
+    const QUALIFIERS: [&str; 6] = [" outer membrane", " inner membrane", " intermembrane space", " membrane", " lumen", " matrix"];
+    let head = location.split(',').next().unwrap_or(location).trim();
+    let lower = head.to_ascii_lowercase();
+    let mut end = head.len();
+    for q in QUALIFIERS {
+        if lower[..end].ends_with(q) {
+            end -= q.len();
+            break;
+        }
+    }
+    let core = head[..end].trim_end();
+    if core.is_empty() || core.eq_ignore_ascii_case("cell") { head } else { core }
+}
+
+/// Do two proteins share a compartment? Compared at the top level, so
+/// `Nucleus, PML body` and `Nucleus` meet; finer places do not count.
+pub fn share_compartment(a: &[String], b: &[String]) -> bool {
+    a.iter().any(|x| b.iter().any(|y| compartment(x).eq_ignore_ascii_case(compartment(y))))
+}
+
+/// Accession → locations, from a search asked for `cc_subcellular_location`.
+pub fn parse_locations_search(json: &str) -> Result<Vec<(String, Vec<String>)>> {
+    let v: Value = serde_json::from_str(json).context("UniProt's answer is not JSON")?;
+    let list = v["results"].as_array().context("UniProt's answer has no results list")?;
+    Ok(list.iter().filter_map(|r| Some((text(&r["primaryAccession"])?, parse_locations(r)))).collect())
+}
+
+/// The subcellular locations of up to 25 entries, in one request.
+pub fn locations_of(accessions: &[String]) -> Result<Vec<(String, Vec<String>)>> {
+    let valid: Vec<&String> = accessions.iter().filter(|a| is_accession(a)).take(25).collect();
+    if valid.is_empty() {
+        return Ok(Vec::new());
+    }
+    let query = valid.iter().map(|a| format!("accession:{a}")).collect::<Vec<_>>().join(" OR ");
+    let url = format!("{API}/search?format=json&size={}&fields=accession,cc_subcellular_location&query={}", valid.len(), enc(&query));
+    parse_locations_search(&get_json(&url)?.to_string())
 }
 
 /// Does this look like a UniProt accession (`P03366`, `Q9BYF1`, `A0A0B4J2F0`)?
@@ -252,6 +306,21 @@ pub fn entry(accession: &str) -> Result<Entry> {
         "{API}/{accession}?format=json&fields={ENTRY_FIELDS}"
     );
     parse_entry(&get_json(&url)?.to_string())
+}
+
+/// The reviewed UniProt accession of a STRING protein (`9606.ENSP00000363822`),
+/// through UniProt's cross-reference to STRING; failing that, by gene name in
+/// that species. `None` when neither finds a reviewed entry.
+pub fn accession_for_string(string_id: &str, gene: &str, taxon: u64) -> Result<Option<String>> {
+    let by_xref = format!("xref:string-{string_id} AND reviewed:true");
+    if let Some(hit) = search(&by_xref, 1, false)?.into_iter().next() {
+        return Ok(Some(hit.accession));
+    }
+    if gene.trim().is_empty() || taxon == 0 {
+        return Ok(None);
+    }
+    let by_gene = format!("gene_exact:{} AND organism_id:{taxon} AND reviewed:true", gene.trim());
+    Ok(search(&by_gene, 1, false)?.into_iter().next().map(|h| h.accession))
 }
 
 pub fn format_hits(hits: &[Hit], query: &str) -> String {
@@ -397,6 +466,8 @@ mod tests {
     const ENTRY: &str = include_str!("../tests/fixtures/uniprot_entry.json");
     /// The androgen receptor, asked for with every field `entry` asks for.
     const AR: &str = include_str!("../tests/fixtures/uniprot_entry_features.json");
+    /// `xref:string-9606.ENSP00000219548 AND reviewed:true`: STUB1.
+    const STRING_XREF: &str = include_str!("../tests/fixtures/uniprot_string_xref.json");
 
     #[test]
     fn reads_domains_disorder_sites_and_variants() {
@@ -443,6 +514,7 @@ mod tests {
         assert_eq!(human.name, "Angiotensin-converting enzyme 2");
         assert_eq!(human.genes, ["ACE2"]);
         assert_eq!((human.organism.as_str(), human.length, human.reviewed), ("Homo sapiens", 805, true));
+        assert_eq!(human.taxon, Some(9606));
         assert!(parse_search("{}").is_err());
     }
 
@@ -481,6 +553,33 @@ mod tests {
         assert!(format_hits(&[], "zzz").contains("no protein"));
     }
 
+    #[test]
+    fn reads_locations_of_several_entries_and_compares_compartments() {
+        let found = parse_locations_search(include_str!("../tests/fixtures/uniprot_locations.json")).unwrap();
+        let of = |acc: &str| found.iter().find(|(a, _)| a == acc).map(|(_, l)| l.clone()).unwrap();
+        let (lc3b, p62, ar) = (of("Q9GZQ8"), of("Q13501"), of("P10275"));
+        assert_eq!(lc3b[0], "Cytoplasmic vesicle, autophagosome membrane");
+        assert!(p62.contains(&"Nucleus, PML body".to_string()));
+        assert_eq!(ar, ["Nucleus", "Cytoplasm"]);
+        assert_eq!(compartment("Cytoplasm, cytoskeleton"), "Cytoplasm");
+        assert_eq!(compartment("Mitochondrion outer membrane"), "Mitochondrion");
+        assert_eq!(compartment("Endoplasmic reticulum membrane"), "Endoplasmic reticulum");
+        assert_eq!(compartment("Preautophagosomal structure membrane"), "Preautophagosomal structure");
+        assert_eq!(compartment("Cell membrane"), "Cell membrane");
+        // FUNDC1 binds LC3 on mitochondria: UniProt words the two places differently.
+        assert!(share_compartment(&["Mitochondrion outer membrane".into()], &lc3b));
+        // LC3B and p62 meet on autophagosomes (and in the cytoplasm); AR and p62 in the nucleus.
+        assert!(share_compartment(&lc3b, &p62) && share_compartment(&ar, &p62));
+        assert!(!share_compartment(&["Mitochondrion membrane".into()], &["Nucleus".into()]));
+        assert!(!share_compartment(&[], &ar));
+    }
+
+    #[test]
+    fn reads_the_entry_cross_referenced_from_string() {
+        let hits = parse_search(STRING_XREF).unwrap();
+        assert_eq!((hits[0].accession.as_str(), hits[0].id.as_str(), hits[0].taxon), ("Q9UNE7", "CHIP_HUMAN", Some(9606)));
+    }
+
     /// Needs the network: `cargo test -p sources -- --ignored`.
     #[test]
     #[ignore]
@@ -488,5 +587,6 @@ mod tests {
         let hits = search("gene_exact:ACE2 AND organism_id:9606", 3, true).unwrap();
         assert_eq!(hits[0].accession, "Q9BYF1");
         assert!(entry("Q9BYF1").unwrap().structures.len() > 50);
+        assert_eq!(accession_for_string("9606.ENSP00000219548", "STUB1", 9606).unwrap().as_deref(), Some("Q9UNE7"));
     }
 }

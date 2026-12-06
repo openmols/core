@@ -368,6 +368,83 @@ measured with Rosetta 2025.51 (image `rosettacommons/rosetta:serial-420`) on a 2
 
 ---
 
+## Interaction partners from STRING *(done; verified on AR and TP53)*
+
+- **`string_network`:** the assistant finds a protein's partners in STRING and the links among them, each
+  with its seven evidence channels. The protein can be named by a project structure, a UniProt accession or a
+  gene name. A PDB structure is mapped to UniProt chain by chain through SIFTS (PDBe), and an AlphaFold model
+  carries its accession. Partners are mapped to reviewed UniProt entries (UniProt's STRING cross-reference,
+  then gene name in that species). The network is stored in the project's `networks` table. STRING is paced to
+  one request a second, and only identifiers are sent.
+- **`string_edge`:** one link in full, taken from the stored network, or asked of STRING for two proteins not in it.
+- **`load_network_proteins`:** partners' structures go into the project and the scene. `auto` takes the
+  best-resolved PDB entry and falls back to AlphaFold. The report gives how much of the protein the entry
+  covers, since the best-resolved entry is often one domain (EP300: 114 of 2414 residues). A partner already in
+  the project is reused.
+- **Network tab:** next to 3D in the centre. The query is in the middle and partners sit on a ring by score.
+  A link's colour is its strongest channel and its width the combined score. Clicking a protein or a link
+  shows its details, a protein's structure can be loaded from there, and partners already loaded are marked.
+  Data: STRING, CC BY 4.0.
+- **Verified:** a scripted run (`OPENMOLS_TOOL_SCRIPT`) went from 2AM9 to the AR network (10 partners, 16 partner
+  links), then an edge, then 3 partners loaded; the tab was checked on screen.
+- **Not yet:** pan and zoom, a force layout for large networks, marks across networks (a partner loaded from one
+  network is not marked in another).
+
+## MD system builder and runs *(scripts verified locally; images not yet built)*
+Assistant tools `build_md_system`, `run_md` and `md_status` (`crates/app/src/md_tools.rs`). Each takes scene
+entities in their current poses, and every field of `jobs::md::SystemSpec` can be set through `options`. The scripts
+are `crates/jobs/src/md_*.py`; the images are `docker/{md-build,md-martini,calvados,md-run}`.
+- **All-atom** (`md_build.py`, OpenMM 8):
+  - PDBFixer repair (`fill_missing`: atoms, internal loops or everything);
+  - protonation by OpenMM's rules or PROPKA (pdb2pqr);
+  - CHARMM36m (2024 port), ff19SB or ff14SB with their own or another water; OpenFF or GAFF2 ligands from an SDF
+    or a PDB plus SMILES;
+  - cubic, dodecahedral or octahedral box, padding, salt;
+  - one-lipid membranes. Transmembrane proteins use `addMembrane`. A peripheral protein is set 0.4 nm above a bare
+    bilayer, and the box is extended and refilled. `addMembrane` cannot do this itself: it relaxes lipids in the
+    patch's few-nm box, where a protein above the bilayer meets the lower leaflet's image and the run gives NaN;
+  - minimisation as the check.
+  - OpenMM gets `system.xml` and a PDB. GROMACS: CHARMM36m is built with `pdb2gmx` from the official port, and AMBER
+    is converted by ParmEd.
+  - ParmEd's conversion is refused when it would lose terms: ff19SB's 13 residue-specific CMAP grids collapsed into
+    one, and OPC's virtual site was dropped. Both were seen on 1UGM, so ff19SB and four-site water run on OpenMM.
+- **Martini 3** (`md_martini.py`):
+  - PDBFixer, then martinize2 (DSSP through mdtraj; elastic network, Go model or neither);
+  - insane for water, salt and mixed membranes (peripheral or transmembrane);
+  - the Martini 3.0.0 release files (Apache-2.0);
+  - grompp and minimisation as the check.
+  - Lipids are those in the 3.0.0 release: no cholesterol or PIPs yet.
+- **CALVADOS 3** (`md_calvados.py`):
+  - whole chains (PDBFixer builds the gaps and termini);
+  - folded domains from pLDDT, DSSP or given ranges, restrained harmonically. Confident stretches shorter than 25
+    residues stay free and are listed, as AR's polyQ helix is;
+  - a 1000-step CPU run as the check.
+- **Runs** (`md_run.py`):
+  - OpenMM (CUDA, then OpenCL, then CPU): restrained equilibration, then NPT production, semi-isotropic with a
+    membrane; heavy hydrogens for a 4 fs step;
+  - GROMACS with POSRES equilibration;
+  - CALVADOS with its own 10 fs step;
+  - `progress.json` for `md_status`;
+  - the trajectory without water and ions, made whole, as DCD beside a PDB, which loads as frames
+    (`molecule::dcd`, `Structure::load` picks up `x.dcd` beside `x.pdb`, thinned to 2000 frames).
+- **Verified here (Windows, Python venv, no Docker):**
+  - LC3B (1UGM) built with ff14SB for GROMACS, CHARMM36m for OpenMM and ff19SB/OPC for OpenMM;
+  - LC3B in Martini 3, in water and on POPC:POPE (peripheral, about 1.1 nm above the phosphates). Topology and
+    coordinates matched atom for atom.
+  - Full-length AR (AlphaFold) in CALVADOS: DBD and LBD restrained, NTD free.
+  - LC3B peripheral on all-atom POPE (CHARMM36m): 179k atoms, 508 lipids, a 12.3 x 11.7 nm patch (OpenMM tiles
+    whole patches); minimised without clashes. It is slow: about 10 minutes, mostly `addSolvent`.
+  - Short runs of all three on OpenMM (OpenCL on the RTX 4070) gave loadable trajectories.
+- **Not yet:**
+  - building and running the four images, including GROMACS (no `gmx` here, so `pdb2gmx`/grompp are unchecked);
+  - the CHARMM36m GROMACS route;
+  - mixed all-atom membranes (packmol-memgen);
+  - the LC3-II Gly-PE anchor (refused until the link has parameters);
+  - CGenFF ligands; Espaloma (left out of the image: PyTorch);
+  - a build dialog in the UI (the assistant tools only).
+
+---
+
 ## File formats
 
 Structures load from PDB (`.pdb`, biological assemblies `.pdb1`…, `.ent`,
