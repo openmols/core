@@ -113,6 +113,7 @@ impl Default for JobDefaults {
             ad_covalent: false,
             ad_warhead: jobs::autodock::Warhead::Acrylamide,
             dock_effort: jobs::rosetta::Effort::Standard,
+            md: jobs::md::SystemSpec::default(),
         }
     }
 }
