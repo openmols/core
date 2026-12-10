@@ -19,4 +19,9 @@ RUN mkdir -p /opt/martini && cd /opt/martini \
     && cp -r martini-forcefields-main/martini_forcefields/regular/v3.0.0/gmx_files/. /opt/martini/ \
     && rm -rf martini-forcefields-main && test -f /opt/martini/martini_v3.0.0.itp
 ENV MARTINI_ITP="/opt/martini" PYTHONUTF8=1
+# GROMACS's activation hook cannot expand `gmx-completion-*.bash` under the
+# micromamba entrypoint's `set -ef`, and `set -e` then kills the container
+# before the job runs. Turn globbing back on inside the hook.
+RUN hook=/opt/conda/etc/conda/activate.d/gromacs_activate.sh \
+    && sed -i '1a set +f' "$hook" && grep -q 'set +f' "$hook"
 WORKDIR /work

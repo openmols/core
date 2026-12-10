@@ -18,6 +18,7 @@ mod example;
 mod job_dialogs;
 mod jobs_ui;
 mod links;
+mod md_dialog;
 mod md_tools;
 mod measure_panel;
 mod network_tools;

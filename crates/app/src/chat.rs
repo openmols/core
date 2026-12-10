@@ -25,6 +25,11 @@ pub struct ChatPanel {
     input: Entity<InputState>,
     messages: Vec<Message>,
     conversation: Option<Id>,
+    /// The project's saved chats, newest first: (id, title, messages).
+    history: Vec<(Id, String, usize)>,
+    show_history: bool,
+    /// The chat whose delete button is armed, waiting for a second click.
+    confirm_delete: Option<Id>,
     streaming: String,
     busy: bool,
     error: Option<String>,
@@ -253,6 +258,9 @@ impl ChatPanel {
             input,
             messages: Vec::new(),
             conversation: None,
+            history: Vec::new(),
+            show_history: false,
+            confirm_delete: None,
             streaming: String::new(),
             busy: false,
             error: None,
@@ -279,6 +287,8 @@ impl ChatPanel {
         self.error = None;
         self.conversation = conversation;
         self.messages = messages;
+        self.show_history = false;
+        self.confirm_delete = None;
         self.scroll.scroll_to_bottom();
         cx.notify();
     }
@@ -291,7 +301,103 @@ impl ChatPanel {
         self.messages.clear();
         self.conversation = None;
         self.error = None;
+        self.show_history = false;
         cx.notify();
+    }
+
+    /// The project's saved chats, newest first (the workspace reads them).
+    pub fn set_history(&mut self, history: Vec<(Id, String, usize)>, cx: &mut Context<Self>) {
+        self.history = history;
+        cx.notify();
+    }
+
+    /// Reread the list from the project. Only call it when the workspace is
+    /// not itself updating: `show_conversation` is given the list instead.
+    fn refresh_history(&mut self, cx: &mut Context<Self>) {
+        let Some(ws) = self.workspace.upgrade() else { return };
+        let list = ws
+            .read(cx)
+            .project
+            .as_ref()
+            .and_then(|p| p.conversation_sizes().ok())
+            .map(|v| v.into_iter().map(|(c, n)| (c.id, c.title, n)).collect())
+            .unwrap_or_default();
+        self.history = list;
+    }
+
+    /// Open a saved chat. The messages are read here rather than through the
+    /// workspace, which is what `show_conversation` does and cannot be called
+    /// from inside the chat's own update.
+    fn open_saved(&mut self, id: Id, cx: &mut Context<Self>) {
+        let Some(ws) = self.workspace.upgrade() else { return };
+        let messages: Option<Vec<Message>> = ws.read(cx).project.as_ref().and_then(|p| {
+            Some(p.messages(id).ok()?.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
+        });
+        match messages {
+            Some(messages) => self.show_conversation(Some(id), messages, cx),
+            None => {
+                self.error = Some("that chat could not be read".into());
+                cx.notify();
+            }
+        }
+    }
+
+    fn delete_saved(&mut self, id: Id, cx: &mut Context<Self>) {
+        let Some(ws) = self.workspace.upgrade() else { return };
+        if let Some(project) = ws.read(cx).project.as_ref() {
+            project.delete_conversation(id).ok();
+        }
+        if self.conversation == Some(id) {
+            self.new_conversation(cx);
+            self.show_history = true;
+        }
+        self.confirm_delete = None;
+        self.refresh_history(cx);
+        cx.notify();
+    }
+
+    /// The project's saved chats: click to open one, × twice to delete it.
+    fn render_history(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.history.is_empty() {
+            return div().id("chat-history").child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x7d818c))
+                    .child("No saved chats in this project yet. Every chat is saved as you talk."),
+            );
+        }
+        let mut list = div().id("chat-history").flex().flex_col().gap_1().max_h(px(260.0)).overflow_y_scroll();
+        for (id, title, count) in self.history.clone() {
+            let current = self.conversation == Some(id);
+            let armed = self.confirm_delete == Some(id);
+            let open = Button::new(("chat-open", id as usize))
+                .tooltip("Open this chat")
+                .label(format!("{title}  ·  {count} message{}", if count == 1 { "" } else { "s" }))
+                .xsmall()
+                .on_click(cx.listener(move |this, _, _, cx| this.open_saved(id, cx)));
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(div().flex_1().child(if current { open.primary() } else { open }))
+                    .child(
+                        Button::new(("chat-delete", id as usize))
+                            .tooltip(if armed { "Click again to delete this chat for good" } else { "Delete this chat" })
+                            .label(if armed { "delete?" } else { "x" })
+                            .xsmall()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.confirm_delete == Some(id) {
+                                    this.delete_saved(id, cx);
+                                } else {
+                                    this.confirm_delete = Some(id);
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
+        }
+        list
     }
 
     /// Append to the transcript and persist to the project (if one is open).
@@ -301,7 +407,16 @@ impl ChatPanel {
         {
             if self.conversation.is_none() && message.role == Role::User {
                 let title: String = message.content.chars().take(60).collect();
-                self.conversation = project.create_conversation(&title).ok().map(|c| c.id);
+                if let Ok(c) = project.create_conversation(&title) {
+                    self.conversation = Some(c.id);
+                    self.history.insert(0, (c.id, c.title, 0));
+                }
+            }
+            // Keep the count in the picker right.
+            if let Some(id) = self.conversation
+                && let Some(row) = self.history.iter_mut().find(|(c, _, _)| *c == id)
+            {
+                row.2 += 1;
             }
             if let Some(id) = self.conversation {
                 project
@@ -570,10 +685,30 @@ impl Render for ChatPanel {
                     .items_center()
                     .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child("Assistant"))
                     .child(
-                        Button::new("new-chat").tooltip("Start a new conversation")
-                            .label("New chat")
-                            .small()
-                            .on_click(cx.listener(|this, _, _, cx| this.new_conversation(cx))),
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child({
+                                let b = Button::new("chat-history")
+                                    .tooltip("The chats saved in this project")
+                                    .label(if self.history.is_empty() { "History".to_string() } else { format!("History ({})", self.history.len()) })
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_history = !this.show_history;
+                                        this.confirm_delete = None;
+                                        if this.show_history {
+                                            this.refresh_history(cx);
+                                        }
+                                        cx.notify();
+                                    }));
+                                if self.show_history { b.primary() } else { b }
+                            })
+                            .child(
+                                Button::new("new-chat").tooltip("Start a new conversation")
+                                    .label("New chat")
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| this.new_conversation(cx))),
+                            ),
                     ),
             )
             .child(
@@ -586,6 +721,7 @@ impl Render for ChatPanel {
                             .ok();
                     }),
             );
+        let header = if self.show_history { header.child(self.render_history(cx)) } else { header };
 
         let mut transcript = div()
             .id("transcript")

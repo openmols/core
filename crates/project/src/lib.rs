@@ -544,6 +544,28 @@ impl Project {
         Ok(())
     }
 
+    /// Delete a conversation and its messages.
+    pub fn delete_conversation(&self, id: Id) -> Result<()> {
+        self.db.execute("DELETE FROM messages WHERE conversation_id = ?1", [id])?;
+        self.db.execute("DELETE FROM conversations WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// How many messages each conversation holds, newest conversation first.
+    pub fn conversation_sizes(&self) -> Result<Vec<(Conversation, usize)>> {
+        let mut out: Vec<(Conversation, usize)> = Vec::new();
+        for c in self.conversations()? {
+            let n: i64 = self.db.query_row(
+                "SELECT COUNT(*) FROM messages WHERE conversation_id = ?1",
+                [c.id],
+                |r| r.get(0),
+            )?;
+            out.push((c, n as usize));
+        }
+        out.reverse();
+        Ok(out)
+    }
+
     /// Append a message (any JSON document) to a conversation.
     pub fn append_message(&self, conversation: Id, message: &serde_json::Value) -> Result<()> {
         self.db.execute(
@@ -764,6 +786,11 @@ mod tests {
         let p = Project::open(&root).unwrap();
         assert_eq!(p.structures().unwrap().len(), 2);
         assert_eq!(p.messages(c.id).unwrap()[0]["content"], "hi");
+        let (listed, n) = p.conversation_sizes().unwrap().remove(0);
+        assert_eq!((listed.id, listed.title.as_str(), n), (c.id, "Binding site", 1));
+        p.delete_conversation(c.id).unwrap();
+        assert!(p.conversations().unwrap().is_empty());
+        assert!(p.messages(c.id).unwrap().is_empty());
         // A scene view keeps the rest of its scene; a view of this structure alone goes.
         p.save_view("scene", Some(s.id), &json!({"entities": [{"structure_id": s.id}, {"structure_id": s2.id}]})).unwrap();
         let file = p.structure_path(&s);

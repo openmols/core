@@ -1852,6 +1852,21 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, window, cx| this.open_dock_proteins(None, window, cx))),
                 )
                 .child(
+                    Button::new("md-build").tooltip("Build a simulation system from the scene: all-atom, Martini 3 or CALVADOS")
+                        .label("Molecular dynamics…")
+                        .primary()
+                        .xsmall()
+                        .disabled(!has_project)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_md_dialog(false, window, cx))),
+                )
+                .child(
+                    Button::new("md-run").tooltip("Run a system you have already built")
+                        .label("Run a built system…")
+                        .xsmall()
+                        .disabled(!has_project)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_md_dialog(true, window, cx))),
+                )
+                .child(
                     Button::new("dock").tooltip("Fast rigid protein-protein search with FRODOCK alone, with its own options")
                         .label("FRODOCK only…")
                         .xsmall()

@@ -365,8 +365,17 @@ overlap 0.6")
                 Some((Some(last.id), messages))
             })
             .unwrap_or_default();
-        self.chat
-            .update(cx, |c, cx| c.show_conversation(conversation, messages, cx));
+        // The project's other chats, for the drawer's History button.
+        let history: Vec<(project::Id, String, usize)> = self
+            .project
+            .as_ref()
+            .and_then(|p| p.conversation_sizes().ok())
+            .map(|v| v.into_iter().map(|(c, n)| (c.id, c.title, n)).collect())
+            .unwrap_or_default();
+        self.chat.update(cx, |c, cx| {
+            c.show_conversation(conversation, messages, cx);
+            c.set_history(history, cx);
+        });
         cx.notify();
     }
 

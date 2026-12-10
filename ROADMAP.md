@@ -390,7 +390,14 @@ measured with Rosetta 2025.51 (image `rosettacommons/rosetta:serial-420`) on a 2
 - **Not yet:** pan and zoom, a force layout for large networks, marks across networks (a partner loaded from one
   network is not marked in another).
 
-## MD system builder and runs *(scripts verified locally; images not yet built)*
+## Saved chats
+Every message is written to the project as it is sent (`conversations` and `messages`), and the title is the
+first 60 characters of the first question. Opening a project restores the latest chat; **History** in the
+assistant's header lists all of this project's chats, newest first, with their message counts. Click one to
+reopen it and carry on in it; `x` twice deletes one. *Verified in the app: two saved chats listed, the older one
+reopened.*
+
+## MD system builder and runs *(scripts verified locally; md-run image built)*
 Assistant tools `build_md_system`, `run_md` and `md_status` (`crates/app/src/md_tools.rs`). Each takes scene
 entities in their current poses, and every field of `jobs::md::SystemSpec` can be set through `options`. The scripts
 are `crates/jobs/src/md_*.py`; the images are `docker/{md-build,md-martini,calvados,md-run}`.
@@ -435,13 +442,54 @@ are `crates/jobs/src/md_*.py`; the images are `docker/{md-build,md-martini,calva
   - LC3B peripheral on all-atom POPE (CHARMM36m): 179k atoms, 508 lipids, a 12.3 x 11.7 nm patch (OpenMM tiles
     whole patches); minimised without clashes. It is slow: about 10 minutes, mostly `addSolvent`.
   - Short runs of all three on OpenMM (OpenCL on the RTX 4070) gave loadable trajectories.
+- **Dialog** (`crates/app/src/md_dialog.rs`), from the Jobs tab: **Molecular dynamics...** and
+  **Run a built system...**. One form with two tabs, over the same code as the assistant's tools.
+  - Build: the scene objects, each shown as what it would be (protein, AlphaFold protein with pLDDT, small
+    molecule, or a molecule whose bond orders are missing); resolution, and only the fields that resolution uses;
+    the membrane; CALVADOS domains. `SystemSpec::check()` runs on every keystroke, so a refused combination is
+    shown, with its warnings, before anything starts, and Build is greyed out until it passes.
+  - Run: the project's finished builds (each read from its own `spec.json`), the lengths, and the GPU, which
+    follows what was detected and cannot be ticked when Docker has no GPU.
+  - The form's values are remembered in `Config.job_defaults.md` for next time.
+- **GPU** (`crates/jobs/src/gpu.rs`): `nvidia-smi` on the host, then a container asked for `--gpus all`, so a
+  missing container toolkit is caught before a job. Settings -> Tools names the card. A GPU image whose run is
+  refused by Docker anyway is rerun on the CPU, and the job folder gets a `gpu.txt` saying so.
 - **Not yet:**
-  - building and running the four images, including GROMACS (no `gmx` here, so `pdb2gmx`/grompp are unchecked);
+  - running the four images end to end (md-run builds; the others are unbuilt here, and GROMACS `pdb2gmx`/grompp
+    are unchecked);
   - the CHARMM36m GROMACS route;
   - mixed all-atom membranes (packmol-memgen);
   - the LC3-II Gly-PE anchor (refused until the link has parameters);
-  - CGenFF ligands; Espaloma (left out of the image: PyTorch);
-  - a build dialog in the UI (the assistant tools only).
+  - CGenFF ligands; Espaloma (left out of the image: PyTorch).
+
+## Binding free energies with OpenFE *(planned, not started)*
+The largest gap against commercial suites: docking ranks poses, but not affinities. OpenFE
+([docs.openfree.energy](https://docs.openfree.energy/), MIT) computes relative binding free energies on OpenMM,
+which is already in `md-run`. Researched 2026-12-06; the numbers below are from its docs and need checking against
+the version pinned.
+- **Image** `docker/openfe`: the published `ghcr.io/openfreeenergy/openfe` at a version tag, with `cuda-version`
+  matched to the driver as its install guide says. OpenFE is POSIX-only, so the container is the only route on
+  Windows. `gpu: true`.
+- **`jobs::openfe`**: a `FepSpec` (protein, ligands with poses, mapper, network, lambda windows, production ns,
+  repeats, charge method), `check()` for what the protocol refuses, and the three steps it drives:
+  `openfe plan-rbfe-network -M ligands.sdf -p protein.pdb -o net/`, then `openfe quickrun` per transformation
+  JSON (two legs, complex and solvent, per edge x repeats), then `openfe gather --report ddg --tsv`.
+- **Defaults to expose**: 11 lambda windows, 3 repeats, 4 fs with heavy hydrogens, HREX, ff14SB with
+  openff-2.2.1 ligands, TIP3P, 0.15 M NaCl, kartograf mapping and a minimal spanning network. Each is a field,
+  as in `SystemSpec`.
+- **Cost is the design problem.** An edge is 11 windows x 2 legs x 3 repeats of a few ns: hours per edge on one
+  4070, days for a series. So the job runs leg by leg, writes `progress.json` after each, and resumes
+  (`quickrun --resume`), and the dialog states the estimate before it starts. One repeat and fewer windows make a
+  cheap first pass.
+- **Results**: a table of ΔΔG per edge and ΔG per ligand with uncertainties, anchored to one measured affinity if
+  the user gives it; ChEMBL activities, which the app already fetches, for comparison. The ligand network is drawn
+  in the Network tab, which already draws graphs. Failed legs show as failed rather than silently dropping a
+  ligand.
+- **Say what it cannot do**: close analogues in one known pose only; roughly 1 kcal/mol at best; not scaffold hops
+  or uncertain binding modes. The tool's own text should say this, as the MD builder's notes do.
+- **Open questions**: default equilibration/production lengths (read `default_settings()`); whether absolute
+  binding (`AbsoluteBindingProtocol`) and `SepTop` are steady enough to offer; am1bcc charging cost on CPU
+  (ambertools SQM) versus NAGL; the real per-edge time here, which only a measured run will tell.
 
 ---
 

@@ -93,6 +93,8 @@ pub struct JobDefaults {
     pub ad_warhead: jobs::autodock::Warhead,
     /// Protein docking effort the dialog opens with.
     pub dock_effort: jobs::rosetta::Effort,
+    /// What the MD dialog opens with (components and name are not kept).
+    pub md: jobs::md::SystemSpec,
 }
 
 impl Default for JobDefaults {

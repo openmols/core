@@ -20,5 +20,11 @@ RUN pip install --no-cache-dir "git+https://github.com/maccallumlab/martini_open
 RUN mkdir -p /opt/gmxff && cd /opt/gmxff \
     && curl -fsSL "https://mackerell.umaryland.edu/download.php?filename=CHARMM_ff_params_files/charmm36-jul2022.ff.tgz" -o c36.tgz \
     && tar xzf c36.tgz && rm c36.tgz && test -d charmm36-jul2022.ff
+# The micromamba entrypoint activates the environment under `set -ef`, and with
+# globbing off GROMACS's activation hook cannot expand `gmx-completion-*.bash`;
+# `set -e` then kills the container before the job runs. Turn globbing back on
+# inside the hook.
+RUN hook=/opt/conda/etc/conda/activate.d/gromacs_activate.sh \
+    && sed -i '1a set +f' "$hook" && grep -q 'set +f' "$hook"
 ENV GMXLIB="/opt/gmxff" PYTHONUTF8=1
 WORKDIR /work

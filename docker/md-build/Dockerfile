@@ -17,5 +17,10 @@ ENV PATH="/opt/conda/bin:${PATH}"
 RUN mkdir -p /opt/gmxff && cd /opt/gmxff \
     && curl -fsSL "https://mackerell.umaryland.edu/download.php?filename=CHARMM_ff_params_files/charmm36-jul2022.ff.tgz" -o c36.tgz \
     && tar xzf c36.tgz && rm c36.tgz && test -d charmm36-jul2022.ff
+# GROMACS's activation hook cannot expand `gmx-completion-*.bash` under the
+# micromamba entrypoint's `set -ef`, and `set -e` then kills the container
+# before the job runs. Turn globbing back on inside the hook.
+RUN hook=/opt/conda/etc/conda/activate.d/gromacs_activate.sh \
+    && sed -i '1a set +f' "$hook" && grep -q 'set +f' "$hook"
 ENV GMXLIB="/opt/gmxff" CHARMM_GMX_FF="charmm36-jul2022"
 WORKDIR /work
