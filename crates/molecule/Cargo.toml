@@ -8,4 +8,5 @@ license.workspace = true
 anyhow.workspace = true
 glam.workspace = true
 pdbtbx = "0.12"
+flate2 = "1"
 nalgebra = "0.33"

@@ -12,7 +12,8 @@ USER root
 RUN micromamba install -y -n base -c conda-forge python=3.11 "openmm>=8.2" pdbfixer mdtraj "gromacs=*=nompi*" numpy scipy networkx pip git curl unzip \
     && micromamba clean -a -y
 ENV PATH="/opt/conda/bin:${PATH}"
-RUN pip install --no-cache-dir vermouth insane "git+https://github.com/maccallumlab/martini_openmm.git"
+# insane 1.2 imports pkg_resources, which setuptools 81 dropped.
+RUN pip install --no-cache-dir "setuptools<81" vermouth insane "git+https://github.com/maccallumlab/martini_openmm.git"
 RUN mkdir -p /opt/martini && cd /opt/martini \
     && curl -fsSL "https://github.com/marrink-lab/martini-forcefields/archive/refs/heads/main.zip" -o m.zip \
     && unzip -q m.zip && rm m.zip \

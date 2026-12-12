@@ -273,7 +273,7 @@ fn ca_trace(s: &Structure, restrict: Option<&[usize]>) -> Vec<(usize, usize, u8)
         .enumerate()
         .filter(|(i, _)| restrict.is_none_or(|r| r.contains(i)))
         .filter_map(|(i, r)| {
-            let ca = s.residue_atom(i, "CA")?;
+            let ca = s.trace_atom(i)?;
             if s.atoms[ca].hetero && one_letter(&r.name).is_none() {
                 return None;
             }

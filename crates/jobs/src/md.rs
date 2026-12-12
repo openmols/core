@@ -701,6 +701,10 @@ pub const RUN_TOOL: &str = "mdrun";
 pub const RUN_SPEC_FILE: &str = "run.json";
 /// Written as the run goes: `{"ns": 12.5, "of": 100, "ns_per_day": 210}`.
 pub const PROGRESS_FILE: &str = "progress.json";
+
+/// `md_run.py` exits with this when a stop signal cut the run short after the engine
+/// checkpointed: the folder is ready to be taken up again, so it is not a failure.
+pub const PAUSED_EXIT: i32 = 7;
 /// The trajectory and its topology, relative to the run job folder.
 pub const TRAJECTORY: &str = "trajectory.dcd";
 pub const TRAJECTORY_TOPOLOGY: &str = "trajectory_top.pdb";

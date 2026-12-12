@@ -4,6 +4,7 @@
 //! bond list. It is deliberately simple and engine-agnostic so that docking
 //! (Vina) and MD (OpenMM/GROMACS) wrappers can produce and consume it later.
 
+pub mod assembly;
 mod bonds;
 pub mod dcd;
 pub mod element;
@@ -321,6 +322,23 @@ impl Structure {
             .find(|&i| self.atoms[i].name == name)
     }
 
+    /// The atom a chain's trace runs through: Cα for a protein, P for a nucleic acid,
+    /// or `BB` for a coarse-grained bead model (Martini, CALVADOS), whose residues have
+    /// no Cα at all — one bead stands for the whole backbone.
+    pub fn trace_atom(&self, residue: usize) -> Option<usize> {
+        self.residue_atom(residue, "CA")
+            .or_else(|| self.residue_atom(residue, "P"))
+            .or_else(|| self.residue_atom(residue, "BB"))
+    }
+
+    /// Whether this residue's trace is a coarse-grained bead rather than a real Cα,
+    /// which rules out a cartoon: there is no C=O to orient a ribbon by.
+    pub fn is_coarse_grained(&self, residue: usize) -> bool {
+        self.residue_atom(residue, "CA").is_none()
+            && self.residue_atom(residue, "P").is_none()
+            && self.residue_atom(residue, "BB").is_some()
+    }
+
     pub fn residue_of(&self, atom: usize) -> &Residue {
         &self.residues[self.atoms[atom].residue as usize]
     }
@@ -346,5 +364,61 @@ impl Structure {
         chains.sort_unstable();
         chains.dedup();
         chains.len()
+    }
+}
+
+#[cfg(test)]
+mod trace_tests {
+    use super::*;
+
+    /// One residue per name list, each residue holding exactly those atom names.
+    fn residues(per_residue: &[&[&str]]) -> Structure {
+        let mut atoms = Vec::new();
+        let mut residues = Vec::new();
+        for (ri, names) in per_residue.iter().enumerate() {
+            let start = atoms.len() as u32;
+            for name in *names {
+                atoms.push(Atom {
+                    name: (*name).into(),
+                    element: Element::C,
+                    position: Vec3::new(atoms.len() as f32 * 3.6, 0.0, 0.0),
+                    residue: ri as u32,
+                    hetero: false,
+                    serial: atoms.len() + 1,
+                    b_factor: 0.0,
+                });
+            }
+            residues.push(Residue {
+                name: "ALA".into(),
+                number: ri as isize + 1,
+                insertion_code: None,
+                chain: "A".into(),
+                atoms: start..atoms.len() as u32,
+            });
+        }
+        Structure { atoms, residues, ..Default::default() }
+    }
+
+    #[test]
+    fn a_bead_model_traces_through_bb() {
+        let s = residues(&[&["BB", "SC1"], &["BB"]]);
+        assert_eq!(s.trace_atom(0), Some(0));
+        assert_eq!(s.trace_atom(1), Some(2));
+        assert!(s.is_coarse_grained(0));
+    }
+
+    #[test]
+    fn an_all_atom_residue_traces_through_ca_not_bb() {
+        // "BB" is only a fallback: a residue with a real Cα is not coarse-grained.
+        let s = residues(&[&["N", "CA", "C", "O", "BB"]]);
+        assert_eq!(s.trace_atom(0).map(|a| s.atoms[a].name.as_str()), Some("CA"));
+        assert!(!s.is_coarse_grained(0));
+    }
+
+    #[test]
+    fn a_residue_with_no_trace_atom_has_none() {
+        let s = residues(&[&["SC1", "SC2"]]);
+        assert_eq!(s.trace_atom(0), None);
+        assert!(!s.is_coarse_grained(0));
     }
 }

@@ -32,6 +32,8 @@ struct Selected {
     /// Has enough Cα atoms to be superposed on something.
     protein: bool,
     can_split: bool,
+    /// Objects in the scene that could be laid out side by side.
+    loose: usize,
     /// A flat 2D drawing that needs a 3D shape.
     flat: bool,
     frame: usize,
@@ -39,7 +41,7 @@ struct Selected {
 }
 
 fn ca_count(structure: &molecule::Structure) -> usize {
-    (0..structure.residues.len()).filter(|&r| structure.residue_atom(r, "CA").is_some()).count()
+    (0..structure.residues.len()).filter(|&r| structure.trace_atom(r).is_some()).count()
 }
 
 fn selected(viewer: &Viewer) -> Option<Selected> {
@@ -59,6 +61,7 @@ fn selected(viewer: &Viewer) -> Option<Selected> {
         offset: viewer.is_offset(index),
         protein: ca_count(s) >= MIN_PAIRS,
         can_split: has_ligand && has_polymer,
+        loose: viewer.arrangeable().len(),
         flat: molecule::sdf::is_flat(s),
         frame: e.frame,
         frames: s.frame_count(),
@@ -226,6 +229,24 @@ impl Workspace {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.bar_menu = None;
                             this.build_3d_for(index, cx)
+                        }))
+                        .into_any_element(),
+                    );
+                }
+                let structure_id = self.viewer.read(cx).entities().get(index).and_then(|e| e.structure_id);
+                let assemblies = structure_id.map(|id| self.assemblies_of(id)).unwrap_or_default();
+                for (which, a) in assemblies.iter().enumerate().take(4) {
+                    rows.push(
+                        button(
+                            format!("assembly-{which}"),
+                            Self::assembly_label(a),
+                            "Place the copies the entry describes (fibril layers, oligomer subunits) as one object, \
+                             kept in the project. It replaces this one in the scene.",
+                        )
+                        .ghost()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.bar_menu = None;
+                            this.build_assembly(index, which, cx)
                         }))
                         .into_any_element(),
                     );
@@ -403,6 +424,21 @@ impl Workspace {
                     this.viewer.update(cx, |v, cx| v.reset_position(index, cx));
                 })),
             )
+            .when(s.loose > 1, |d| {
+                d.child(
+                    button(
+                        "arrange",
+                        "Arrange",
+                        format!(
+                            "Lay the {} objects in the scene out side by side, in the order they were added.                              Attached results come along; Ctrl+Z puts them all back",
+                            s.loose
+                        ),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.viewer.update(cx, |v, cx| v.arrange_scene(cx));
+                    })),
+                )
+            })
             .when(s.protein, |d| {
                 d.child(
                     button(

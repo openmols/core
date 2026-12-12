@@ -166,6 +166,27 @@ impl Project {
         root.as_ref().join(DB_FILE).exists()
     }
 
+    /// The name stored in a project, read without opening it for writing:
+    /// for listing projects that are not open.
+    pub fn read_name(root: impl AsRef<Path>) -> Option<String> {
+        let db = Connection::open_with_flags(
+            root.as_ref().join(DB_FILE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        db.query_row("SELECT value FROM meta WHERE key = 'name'", [], |r| r.get(0)).ok()
+    }
+
+    /// When the project last changed on disk: its database or the database's
+    /// write-ahead log, whichever is newer.
+    pub fn last_modified(root: impl AsRef<Path>) -> Option<SystemTime> {
+        let root = root.as_ref();
+        [DB_FILE.to_string(), format!("{DB_FILE}-wal")]
+            .iter()
+            .filter_map(|f| std::fs::metadata(root.join(f)).and_then(|m| m.modified()).ok())
+            .max()
+    }
+
     fn connect(root: &Path) -> Result<Self> {
         let db = Connection::open(root.join(DB_FILE)).context("opening project database")?;
         db.execute_batch(
@@ -236,7 +257,10 @@ impl Project {
             db,
         };
         project.set_meta("schema_version", &SCHEMA_VERSION.to_string())?;
-        // Jobs that were running when the app last closed can't be resumed.
+        // Jobs that were running when the app last closed: this app is not following them,
+        // whatever became of them. An MD run can be taken up again from its own folder
+        // (Resume in Tools & jobs, which first checks no container is still working there);
+        // every other tool starts from the beginning.
         project.db.execute(
             "UPDATE jobs SET status = 'interrupted', finished_at = ?1 WHERE status IN ('queued', 'running')",
             [now()],

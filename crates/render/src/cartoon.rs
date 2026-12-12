@@ -44,7 +44,12 @@ fn segments(structure: &Structure, selected: &[bool]) -> Vec<Vec<TraceResidue>> 
     let mut current: Vec<TraceResidue> = Vec::new();
 
     for (ri, residue) in structure.residues.iter().enumerate() {
-        let ca = structure.residue_atom(ri, "CA").filter(|&a| selected[a]);
+        // `BB` so a coarse-grained model draws as a coil tube rather than nothing; it has
+        // no C=O, so `orientation` stays zero and the sweep carries the previous frame.
+        let ca = structure
+            .residue_atom(ri, "CA")
+            .or_else(|| structure.residue_atom(ri, "BB"))
+            .filter(|&a| selected[a]);
         let p = structure.residue_atom(ri, "P").filter(|&a| selected[a]);
         let entry = if let Some(ca) = ca {
             let orientation = match (structure.residue_atom(ri, "C"), structure.residue_atom(ri, "O")) {

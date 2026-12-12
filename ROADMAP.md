@@ -5,7 +5,7 @@ Mol\*-quality molecular viewer, projects for discovery campaigns, an LLM
 assistant that drives the app, and open-source engines (docking, MD, cavity
 detection) run in Docker containers.
 
-Status date: 2026-11-23.
+Status date: 2026-12-13.
 
 ## Architecture
 
@@ -58,6 +58,12 @@ on click. *Verified: 1HSG active site at 690 Å³, lined by Asp25/Asp25′.*
 Cartoon (own DSSP, with strand arrowheads), Gaussian surface, ball & stick,
 spacefill, licorice, backbone. Colour by element, chain, secondary structure or
 residue. Targets: all, polymer, ligand, water, selection.
+
+Coarse-grained models are drawn too: a residue's trace atom is Cα, else P, else
+`BB` (`Structure::trace_atom`), so a Martini or CALVADOS system draws as a
+backbone trace rather than loose beads. A bead model opens as **Backbone**, not
+Cartoon — there is no C=O to orient a ribbon by — and the same trace drives the
+residue count, sequence superposition and per-frame fitting.
 
 ---
 
@@ -368,6 +374,107 @@ measured with Rosetta 2025.51 (image `rosettacommons/rosetta:serial-420`) on a 2
 
 ---
 
+## Placing objects meaningfully *(planned; only the bottom two tiers exist)*
+
+Every structure arrives in its own coordinates, which say nothing about where it sits
+relative to anything else: two crystal structures interpenetrate at the origin, an MD
+system written in a box sits hundreds of ångström away. **Tidy** (`crates/app/src/arrange.rs`,
+`Viewer::arrange_scene`) lays objects out in a grid so they can all be seen. That answers
+"I cannot see anything"; it does not answer "where does this sit". These are the tiers
+that do, strongest first. The rule throughout: *a placement is only as good as its source,
+and the scene must say what the source was.*
+
+### P0 — Provenance on every object *(prerequisite for all of the below)*
+A `Placement { source, evidence, score, placed_at }` per entity, written by whatever moved
+it, shown in the object bar, saved with the view, and carried into exported poses.
+`source` is one of: `file` (as deposited), `assembly` (symmetry operators), `template`
+(homology transfer), `docked` (FRODOCK/Rosetta, with rank), `tethered` (linker-constrained
+search), `heuristic` (brought into contact), `manual` (posed by hand), `tidied`.
+Without this, a docked guess and a cryo-EM assembly are indistinguishable a month later,
+and that is how a figure becomes a claim nobody can trace. Build this first: every tier
+below writes into it.
+
+### P1 — Inherited from experiment *(done, as assemblies)*
+Crystal and cryo-EM assembly operators: `crates/molecule/src/assembly.rs` and the
+assembly picker. Nothing is predicted, so nothing can be wrong but the choice of operator
+count. *Verified: 8A9L's three BIOMT operators, rise 4.76888 Å and twist 0.867° per layer.*
+
+### P2 — Transferred from a homologous complex *(not started; the most defensible route that is missing)*
+If any PDB entry holds a relative of A bound to a relative of B, superpose each partner
+onto its counterpart and the placement is inherited from that experiment rather than
+predicted.
+- RCSB sequence search (the same API `fetch_pdb` uses) for each partner;
+- keep entries where both hits occur and their chains are in contact (heavy-atom contacts
+  under 5 Å across a chain pair);
+- pair chains, superpose with the existing Needleman–Wunsch + Kabsch machinery
+  (`molecule::align`), apply the transform to the partner;
+- provenance: "placed by homology to 2ZJD chains A/B, 61% identity over 118 residues",
+  plus the template's resolution and the fraction of the interface the alignment covers.
+- Honest limits: a template says this *family* can bind this way, not that these two do;
+  low identity over a short interface is close to a guess, so the identity and coverage
+  belong next to the placement, not in a log.
+- For LC3 this removes the prediction entirely: deposited LC3–LIR peptide complexes fix
+  the groove geometry, so an ATTEC's LC3 end does not need docking at all.
+
+### P3 — Docking restrained by data *(engine done, entry missing)*
+`jobs::frodock::Restraint` already writes FRODOCK's constraints file
+("at least one atom pair of these two residues within d Å") and filters poses that
+violate it; Rosetta refinement and interface scoring follow. What is missing is a way to
+*enter* restraints from what a paper reports — mutagenesis that abolishes binding,
+crosslinks, NMR chemical-shift perturbations, a known motif — rather than hand-editing
+settings. Needs: a restraint editor (pick residues in the viewer on each partner, set a
+distance), restraints stored with the job and shown with its results, and the count of
+poses that survived filtering reported as part of the score.
+
+### P4 — Unrestrained global docking *(done; see the FRODOCK and Rosetta sections)*
+FFT global search then Rosetta refinement. Gives *possible* positions, ranked. Already
+measured on real pairs here: ranking enriches good poses, 96 decoys do not settle a pair,
+and a docking score does not show that a complex forms. Placement from this tier must
+carry its rank and interface score, and should be plural — several poses, not one answer.
+
+### P5 — Tether-constrained placement *(not started; what the ATTEC work actually needs)*
+For a bifunctional molecule the question is not whether two proteins bind — they do not,
+which is the point — but whether the geometry closes:
+
+> given a warhead bound in a groove on the fibril surface and a linker of span L, can the
+> E3/autophagy partner be placed so its receiving groove takes the other end, without the
+> protein clashing into the fibril?
+
+A satisfiability problem, not a docking problem, and cheap to solve exactly:
+- rigid-body search over the partner's six degrees of freedom, random restarts plus local
+  refinement, scored by a clash penalty against a grid of the target, a tether restraint
+  (warhead anchor atom to the receiving groove's centre within the linker's extended span,
+  roughly 10–25 Å for typical PEG or alkyl linkers), and a reward for buried surface,
+  since a pose grazing the surface is likelier than one hanging in solvent;
+- thousands of poses a second in Rust, no new dependencies, no container;
+- the output is not "the structure" but **the feasible envelope**: which surface sites
+  admit a partner at all, and the minimum linker span each demands — an answer that can be
+  checked against the chemistry that can actually be synthesised;
+- inputs come from what is already here: cavity detection (pyKVFinder) for the surface
+  sites, the assembly for the fibril, the template tier (P2) for the receiving groove.
+
+### P6 — Complex prediction *(not started; external)*
+AlphaFold-Multimer, Boltz or RoseTTAFold3 for the complex itself. The strongest answer for
+a pair that really does bind, and the heaviest: a container, weights, a GPU and minutes to
+hours. Worth it for a genuine partner; wasted on a bifunctional molecule's two ends, which
+is tier P5's job. Noted in the Rosetta section as Foundry, still unused.
+
+### P7 — Brought into contact *(done)*
+`molecule::complex::bring_together`: turn partner 2 so a chosen patch faces partner 1's,
+leave a gap. A starting pose for docking, worthless as a claim, and labelled `heuristic`.
+
+### P8 — Tidied *(done)*
+**Tidy**: a grid, cells sized by the largest object, attached results travelling with
+their protein, one undo step, the camera refitted. Says nothing about biology, and should
+not be named as though it does — rename **Arrange** to **Tidy**.
+
+### Order of work
+P0 (provenance) → P5 (tether search, the project's own question, self-contained) →
+P2 (template transfer, the general win) → P3 (restraint entry) → P6 (prediction) when a
+real complex needs it.
+
+---
+
 ## Interaction partners from STRING *(done; verified on AR and TP53)*
 
 - **`string_network`:** the assistant finds a protein's partners in STRING and the links among them, each
@@ -433,7 +540,29 @@ are `crates/jobs/src/md_*.py`; the images are `docker/{md-build,md-martini,calva
   - CALVADOS with its own 10 fs step;
   - `progress.json` for `md_status`;
   - the trajectory without water and ions, made whole, as DCD beside a PDB, which loads as frames
-    (`molecule::dcd`, `Structure::load` picks up `x.dcd` beside `x.pdb`, thinned to 2000 frames).
+    (`molecule::dcd`, `Structure::load` picks up `x.dcd` beside `x.pdb`, thinned to 2000 frames);
+  - chains recovered from the geometry when the engine writes none: consecutive residues of one chain are a
+    bond apart, so a jump over 0.8 nm is a chain break. *Verified: 8 chains found in a GROMACS-written
+    fibril trajectory that carried a blank chain column.*
+- **Living with a run of days** (`crates/app/src/{md_tools,jobs_ui}.rs`):
+  - **resume**: every stage is skipped if its output is there, and GROMACS, OpenMM and CALVADOS each restart
+    from their checkpoint (`-cpi`, `md.chk`, `restart: checkpoint`), checkpointing every 2 minutes. A resumed
+    run cannot quietly become a different one: to change a run's length, run it in a new folder.
+    *Verified: a run killed mid-production at 0.12 ns skipped minimisation and equilibration, appended its log
+    and trajectory, and finished.*
+  - **pause**: `docker stop` with a 120 s grace, and `md_run.py` forwards the signal to the engine — the script
+    is PID 1, and the kernel drops unhandled signals to PID 1, so without forwarding a stop can only kill the
+    run and throw away everything since the last periodic checkpoint. GROMACS answers TERM by finishing its
+    step, checkpointing and exiting non-zero, so a stop we asked for is reported as a pause (exit code
+    `md::PAUSED_EXIT`, `phase: paused`, no `error.txt`) rather than a failure, and the row keeps Resume.
+    *Verified: stop in 0.87 s against a live GPU run, then resumed twice.*
+  - **frames so far**: the frames already written, loaded into the scene while the run goes on, in a CPU-only
+    container that copies the trajectory before reading it, logs to `snapshot.log` and replaces the run's
+    previous snapshot structure instead of piling up copies.
+  - **adoption**: a run outlives the app that started it, so opening a project looks for a container working in
+    each job's folder (`jobs::job_container`) and follows it again — Cancel works, progress shows, and the
+    finish step runs when it ends. Two containers in one folder would write over each other, so a job with a
+    live container refuses to be started again.
 - **Verified here (Windows, Python venv, no Docker):**
   - LC3B (1UGM) built with ff14SB for GROMACS, CHARMM36m for OpenMM and ff19SB/OPC for OpenMM;
   - LC3B in Martini 3, in water and on POPC:POPE (peripheral, about 1.1 nm above the phosphates). Topology and
@@ -454,6 +583,21 @@ are `crates/jobs/src/md_*.py`; the images are `docker/{md-build,md-martini,calva
 - **GPU** (`crates/jobs/src/gpu.rs`): `nvidia-smi` on the host, then a container asked for `--gpus all`, so a
   missing container toolkit is caught before a job. Settings -> Tools names the card. A GPU image whose run is
   refused by Docker anyway is rerun on the CPU, and the job folder gets a `gpu.txt` saying so.
+- **Membranes and lipids — the gaps** (what an autophagy project needs and cannot yet build):
+  - **Martini 3** carries only the 3.0.0 release lipids: PC, PE, PG, PS, PA, PI and cardiolipin with the usual
+    tails. Missing: **cholesterol**, which is 20–40% of a neuronal membrane and changes order and thickness, and
+    the **phosphoinositides** — PI3P above all, the mark that recruits the autophagy machinery to a forming
+    phagophore. Both exist as published Martini 3 parameters outside the release; the work is vendoring them
+    with their licences and extending `insane`'s composition parsing.
+  - **All-atom** builds one lipid type (OpenMM `addMembrane`). Mixed bilayers need **packmol-memgen** or
+    CHARMM-GUI-style packing: a new image, and a composition editor in the dialog.
+  - **LC3-II**: the Gly120–phosphatidylethanolamine amide is what puts LC3 *on* the membrane, and every ATTEC
+    story depends on it. Still refused, because the link has no parameters in either force field — all-atom
+    needs a CGenFF/GAFF patch for the Gly–PE amide, Martini needs a bonded link between the LC3 C-terminus bead
+    and a PE headgroup bead. Until then LC3 can only be placed *beside* a bilayer, which is a different claim.
+  - **Why it matters here:** an ATTEC brings cargo to a PI3P-marked phagophore whose LC3 is anchored by PE in a
+    cholesterol-rich membrane. Every one of those three is currently out of reach, so membrane work in this
+    project is restricted to bare PC/PE patches with LC3 floating above them.
 - **Not yet:**
   - running the four images end to end (md-run builds; the others are unbuilt here, and GROMACS `pdb2gmx`/grompp
     are unchecked);

@@ -15,7 +15,7 @@ use jobs::md::{self, Component, Engine, Resolution, SystemSpec, Summary};
 use molecule::AtomKind;
 use project::Id;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Frames a run writes by default: enough to see motion, small enough to load.
 const DEFAULT_FRAMES: f32 = 1_000.0;
@@ -287,6 +287,205 @@ impl Workspace {
         }
         text.push_str("\nIt runs on in the background; the trajectory loads into the scene as frames when it ends. md_status reports progress.");
         Ok(Started::Background(text))
+    }
+
+    /// Runs still going in a container of their own, after opening a project.
+    ///
+    /// Opening a project marks every job that was running as interrupted, because this app
+    /// is not following them. A long MD run outlives the app that started it, though, so a
+    /// container still working in a job's folder means that job really is running: say so,
+    /// rather than inviting the user to start a second one beside it.
+    pub(crate) fn restore_live_runs(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = &self.project else { return };
+        let Ok(jobs) = project.jobs() else { return };
+        let live: Vec<(Id, String, String)> = jobs
+            .into_iter()
+            // "paused" too: if the stop did not take, the run is still going and the row
+            // must say so rather than offering to start a second one in the same folder.
+            .filter(|j| j.tool == md::RUN_TOOL && matches!(j.status.as_str(), "interrupted" | "running" | "paused"))
+            .filter_map(|job| {
+                let container = jobs::job_container(project.root(), &job.dir())?;
+                Some((job.id, container, self.md_run_name(&job)))
+            })
+            .collect();
+        for (id, container, name) in live {
+            self.status = Some(format!("MD job {id} is still running in container {container}: following it"));
+            self.attach_job(id, container, Box::new(move |ws, cx| ws.finish_run_md(id, name, cx)), cx);
+        }
+    }
+
+    /// What the built system is called, for the trajectory's title.
+    fn md_run_name(&self, job: &project::Job) -> String {
+        self.project
+            .as_ref()
+            .and_then(|project| {
+                let build = job.params["build_job"].as_i64()?;
+                let build = project.job(build).ok()??;
+                build.params["spec"]["name"].as_str().map(str::to_string)
+            })
+            .unwrap_or_else(|| "system".into())
+    }
+
+    /// `Frames so far`: the trajectory as it stands, loaded into the scene, while the run goes on.
+    ///
+    /// A run of a microsecond takes days, and waiting for the end to see anything is no way
+    /// to work. This reads the frames already written — in its own container, with its own
+    /// log, writing none of the run's files — and loads them as the run's structure, replacing
+    /// the one from the last time it was asked.
+    pub(crate) fn snapshot_run_md(&mut self, id: Id, cx: &mut Context<Self>) {
+        let prepared = (|| -> Result<(jobs::RunSpec, PathBuf)> {
+            let project = self.project.as_ref().context("open a project first")?;
+            let job = project.job(id)?.with_context(|| format!("no job {id}"))?;
+            ensure!(job.tool == md::RUN_TOOL, "job {id} is a {} job, not an MD run", job.tool);
+            let dir = project.job_path(&job);
+            ensure!(dir.join(md::RUN_SPEC_FILE).exists(), "job {id} has no {}", md::RUN_SPEC_FILE);
+            // This version's script: a job folder from an older version has no --snapshot.
+            std::fs::write(dir.join("md_run.py"), md::SCRIPT_RUN)?;
+            std::fs::write(dir.join("md_common.py"), md::SCRIPT_COMMON)?;
+            let mut image = md::MD_RUN;
+            image.gpu = false; // reading frames needs no GPU, and the run is using it
+            Ok((
+                jobs::RunSpec {
+                    limits: jobs::Limits { cpus: Some(2), ..Default::default() },
+                    image,
+                    project_root: project.root().to_path_buf(),
+                    job_dir: job.dir(),
+                    command: format!("{} --snapshot", md::RunSpec::default().command()),
+                    name: format!("openmols-snapshot-{}-{}", id, std::process::id()),
+                },
+                dir,
+            ))
+        })();
+        let (spec, dir) = match prepared {
+            Ok(both) => both,
+            Err(e) => {
+                self.status = Some(format!("{e:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        self.status = Some(format!("Reading the frames job {id} has written so far…"));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let log = dir.join("snapshot.log");
+            let code = crate::chat::blocking(move || jobs::run_logged(&spec, &log)).await;
+            this.update(cx, |ws, cx| {
+                match code {
+                    Ok(0) => ws.show_md_snapshot(id, cx),
+                    Ok(_) => {
+                        let why = std::fs::read_to_string(dir.join("snapshot.log"))
+                            .ok()
+                            .and_then(|text| jobs::failure_reason(&text))
+                            .unwrap_or_else(|| "see snapshot.log in the job folder".into());
+                        ws.status = Some(format!("No frames from job {id}: {why}"));
+                    }
+                    Err(e) => ws.status = Some(format!("{e:#}")),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The snapshot's trajectory into the scene, as one structure per run that is replaced
+    /// each time, so asking again does not fill the project with copies.
+    fn show_md_snapshot(&mut self, id: Id, cx: &mut Context<Self>) {
+        let outcome = (|| -> Result<(Id, String)> {
+            let project = self.project.as_ref().context("project closed")?;
+            let job = project.job(id)?.context("job record missing")?;
+            let dir = project.job_path(&job);
+            let topology = std::fs::read(dir.join(md::TRAJECTORY_TOPOLOGY)).context("the snapshot wrote no topology")?;
+            let source = format!("md:job{id}-so-far");
+            // The title stays as it is when the snapshot is taken again: how far the run has
+            // got belongs in the job's row and the status line, not in a name that would go stale.
+            let title = format!("{} MD, run so far", self.md_run_name(&job));
+            let existing = project.structures()?.into_iter().find(|s| s.source.as_deref() == Some(&source));
+            let entry = match existing {
+                Some(entry) => {
+                    // Same files, new contents: the scene entity is reloaded from them below.
+                    std::fs::write(project.structure_path(&entry), &topology)?;
+                    entry
+                }
+                None => project.add_structure_bytes(&format!("{}.pdb", slug(&title)), &topology, &title, Some(&source))?,
+            };
+            let path = project.structure_path(&entry);
+            std::fs::copy(dir.join(md::TRAJECTORY), path.with_extension("dcd")).context("copying the trajectory")?;
+            let note = std::fs::read(dir.join("snapshot.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .map(|s| format!("Job {id}: {} frames to {} ns of {}", s["frames"], s["done_ns"], s["total_ns"]))
+                .unwrap_or_else(|| format!("Job {id}: the frames written so far"));
+            Ok((entry.id, note))
+        })();
+        match outcome {
+            Ok((structure, note)) => {
+                self.status = Some(note);
+                // replace: the same structure already in the scene is swapped for the longer one.
+                self.load_structure_async(structure, true, cx);
+            }
+            Err(e) => self.status = Some(format!("{e:#}")),
+        }
+    }
+
+    /// Start an MD run again in the folder it already ran in.
+    ///
+    /// Every engine checkpoints and every run resumes (`md_run.py`), so a run killed by a
+    /// reboot, a sleeping laptop or a Docker restart carries on from its last checkpoint
+    /// instead of starting over. The run's own `run.json` is used again untouched: a
+    /// resumed run is the same run, never a different length.
+    pub(crate) fn resume_run_md(&mut self, id: Id, cx: &mut Context<Self>) {
+        match self.prepare_resume_run_md(id) {
+            Ok((spec_run, name, from)) => {
+                self.status = Some(format!("Resuming MD job {id}{from}…"));
+                // The receiver is for callers that wait; resuming from the panel does not.
+                let _rx = self.run_job(id, spec_run, Box::new(move |ws, cx| ws.finish_run_md(id, name, cx)), cx);
+            }
+            Err(e) => self.status = Some(format!("{e:#}")),
+        }
+        cx.notify();
+    }
+
+    /// What `resume_run_md` needs, and the reasons it must not start: a run with no spec
+    /// to run again, or one whose container is still going somewhere else.
+    fn prepare_resume_run_md(&self, id: Id) -> Result<(jobs::RunSpec, String, String)> {
+        let project = self.project.as_ref().context("open a project first")?;
+        let job = project.job(id)?.with_context(|| format!("no job {id}"))?;
+        ensure!(job.tool == md::RUN_TOOL, "job {id} is a {} job, not an MD run", job.tool);
+        let dir = project.job_path(&job);
+        ensure!(
+            dir.join(md::RUN_SPEC_FILE).exists(),
+            "job {id} never started: it has no {}, so there is nothing to carry on from",
+            md::RUN_SPEC_FILE
+        );
+        if let Some(container) = jobs::job_container(project.root(), &job.dir()) {
+            bail!("job {id} is still running, in container {container}: stop it before starting it again");
+        }
+        let run: md::RunSpec = serde_json::from_slice(&std::fs::read(dir.join(md::RUN_SPEC_FILE))?)?;
+        // This version's scripts, so a resumed run gets any fix made since it started.
+        std::fs::write(dir.join("md_run.py"), md::SCRIPT_RUN)?;
+        std::fs::write(dir.join("md_common.py"), md::SCRIPT_COMMON)?;
+        let mut image = md::MD_RUN;
+        image.gpu = job.params["gpu"].as_bool().unwrap_or(true);
+        let name = job.params["build_job"]
+            .as_i64()
+            .and_then(|build| project.job(build).ok().flatten())
+            .and_then(|build| build.params["spec"]["name"].as_str().map(str::to_string))
+            .unwrap_or_else(|| "system".into());
+        let from = std::fs::read(dir.join(md::PROGRESS_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .map(|p| format!(" from {} ns of {}", p["done_ns"], p["total_ns"]))
+            .unwrap_or_default();
+        let spec_run = jobs::RunSpec {
+            limits: Default::default(),
+            image,
+            project_root: project.root().to_path_buf(),
+            job_dir: job.dir(),
+            command: run.command(),
+            name: format!("openmols-job-{}-{}", id, std::process::id()),
+        };
+        Ok((spec_run, name, from))
     }
 
     fn finish_run_md(&mut self, job: Id, name: String, cx: &mut Context<Self>) -> Result<(String, Value)> {

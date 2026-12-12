@@ -114,13 +114,18 @@ impl Component {
 
 /// Mol*-like default: cartoon polymer, ball & stick ligands, no water.
 pub fn default_preset(structure: &Structure) -> Vec<Component> {
-    let has_polymer_trace = structure
-        .residues
-        .iter()
-        .enumerate()
-        .any(|(i, _)| structure.residue_atom(i, "CA").is_some() || structure.residue_atom(i, "P").is_some());
+    let traced = (0..structure.residues.len()).filter(|&i| structure.trace_atom(i).is_some());
+    // A coarse-grained model (Martini, CALVADOS) has a trace but no C=O to orient a ribbon
+    // by, so it opens as a backbone trace instead of a cartoon.
+    let (mut has_polymer_trace, mut coarse) = (false, true);
+    for i in traced {
+        has_polymer_trace = true;
+        coarse &= structure.is_coarse_grained(i);
+    }
     let mut components = Vec::new();
-    if has_polymer_trace {
+    if has_polymer_trace && coarse {
+        components.push(Component::new(Target::Polymer, Representation::Backbone, Coloring::Chain));
+    } else if has_polymer_trace {
         components.push(Component::new(Target::Polymer, Representation::Cartoon, Coloring::Chain));
     } else {
         components.push(Component::new(Target::Polymer, Representation::BallAndStick, Coloring::Element));
@@ -353,10 +358,7 @@ fn backbone(
     const RADIUS: f32 = 0.3;
     let mut prev: Option<(usize, Vec3, usize)> = None;
     for (ri, residue) in structure.residues.iter().enumerate() {
-        let trace = structure
-            .residue_atom(ri, "CA")
-            .or_else(|| structure.residue_atom(ri, "P"))
-            .filter(|&a| selected[a]);
+        let trace = structure.trace_atom(ri).filter(|&a| selected[a]);
         let Some(atom) = trace else {
             prev = None;
             continue;
@@ -370,7 +372,8 @@ fn backbone(
             id: atom as u32,
         });
         if let Some((pa, pp, pr)) = prev {
-            let max = if structure.residue_atom(ri, "CA").is_some() { 4.3 } else { 8.0 };
+            // Cα–Cα is 3.8 Å and a Martini BB–BB bond 3.5 Å; P–P along a nucleic chain is far longer.
+            let max = if structure.residue_atom(ri, "P").is_some() { 8.0 } else { 4.3 };
             if structure.residues[pr].chain == residue.chain && pp.distance(p) < max {
                 scene.cylinders.push(CylinderInstance {
                     p0: pp.to_array(),

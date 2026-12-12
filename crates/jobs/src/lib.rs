@@ -339,8 +339,16 @@ impl RunSpec {
 /// Run a job to completion, streaming output to `<job>/log.txt`.
 /// Returns the container's exit code.
 pub fn run(spec: &RunSpec) -> Result<i32> {
+    run_logged(spec, &spec.log_path())
+}
+
+/// As [`run`], with the output written where you say.
+///
+/// A job's own log is `log.txt`; something run beside a job that is still going (reading
+/// its trajectory, say) must write elsewhere, or it would overwrite the live log.
+pub fn run_logged(spec: &RunSpec, log_path: &Path) -> Result<i32> {
     std::fs::create_dir_all(spec.host_dir())?;
-    let mut log = File::create(spec.log_path())?;
+    let mut log = File::create(log_path)?;
     writeln!(log, "$ {}\n", spec.command)?;
     let mut cmd = docker();
     cmd.args(["run", "--rm", "--name", &spec.name])
@@ -373,10 +381,32 @@ pub fn run(spec: &RunSpec) -> Result<i32> {
     Ok(code)
 }
 
+/// Wait for a container to stop, and give its exit code.
+///
+/// For following a job this app did not start: a long run outlives the app that launched
+/// it, and the next app to open the project can take it over from here. A container that
+/// has already stopped answers at once.
+pub fn wait(name: &str) -> Result<i32> {
+    let out = docker().args(["wait", name]).stderr(Stdio::null()).output().context("docker wait")?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.trim().lines().last().and_then(|l| l.trim().parse().ok()).with_context(|| {
+        format!("docker wait {name} said {:?}", text.trim())
+    })
+}
+
 /// Stop a running job's container (cancellation).
 pub fn stop(name: &str) -> Result<()> {
+    stop_within(name, 2)
+}
+
+/// Stop it, giving the tool `grace` seconds to put itself away before it is killed.
+///
+/// Worth waiting for when the tool answers the signal usefully: GROMACS finishes the
+/// step it is on and writes a checkpoint, so the run carries on from where it stopped
+/// instead of from its last periodic checkpoint.
+pub fn stop_within(name: &str, grace: u32) -> Result<()> {
     let status = docker()
-        .args(["stop", "-t", "2", name])
+        .args(["stop", "-t", &grace.to_string(), name])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()?;
@@ -384,6 +414,44 @@ pub fn stop(name: &str) -> Result<()> {
         bail!("could not stop container {name}");
     }
     Ok(())
+}
+
+/// The running container working in a job's folder, if there is one.
+///
+/// A job started by an earlier run of the app, or by hand, keeps going after the
+/// app that started it has gone: its row then says `interrupted` while the work
+/// carries on. Before starting such a job again, ask this — two containers in one
+/// folder would write over each other's files.
+pub fn job_container(project_root: &Path, job_dir: &str) -> Option<String> {
+    let listed = docker().args(["ps", "-q"]).stderr(Stdio::null()).output().ok()?;
+    let ids: Vec<String> = String::from_utf8_lossy(&listed.stdout).split_whitespace().map(str::to_string).collect();
+    if ids.is_empty() {
+        return None;
+    }
+    let out = docker().arg("inspect").args(&ids).stderr(Stdio::null()).output().ok()?;
+    let containers: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    containers
+        .as_array()?
+        .iter()
+        .find(|c| works_in(c, project_root, job_dir))
+        .and_then(|c| c["Name"].as_str())
+        .map(|n| n.trim_start_matches('/').to_string())
+}
+
+/// Whether a container Docker describes is working in this job's folder: the
+/// project mounted at /work, and /work/<job dir> as its working directory.
+fn works_in(container: &serde_json::Value, project_root: &Path, job_dir: &str) -> bool {
+    let same = |a: &str, b: &str| a.replace('\\', "/").trim_end_matches('/').eq_ignore_ascii_case(b.replace('\\', "/").trim_end_matches('/'));
+    let wanted = format!("/work/{}", job_dir.replace('\\', "/"));
+    if !same(container["Config"]["WorkingDir"].as_str().unwrap_or_default(), &wanted) {
+        return false;
+    }
+    container["Mounts"].as_array().is_some_and(|mounts| {
+        mounts.iter().any(|m| {
+            m["Destination"].as_str() == Some("/work")
+                && m["Source"].as_str().is_some_and(|s| same(s, &project_root.to_string_lossy()))
+        })
+    })
 }
 
 /// Why a job failed, in the words the tool itself used, from its log.
@@ -524,6 +592,31 @@ mod tests {
         let missing = std::path::Path::new("definitely-not-a-folder-12345");
         let err = build_image(&FRODOCK, Some(missing), &log).unwrap_err().to_string();
         assert!(err.contains("not a folder"), "{err}");
+    }
+
+    #[test]
+    fn a_container_is_recognised_by_the_folder_it_works_in() {
+        let root = Path::new("C:/Users/x/projects/p1");
+        let container = |workdir: &str, source: &str| {
+            serde_json::json!({
+                "Name": "/openmols-job-9-123",
+                "Config": {"WorkingDir": workdir},
+                "Mounts": [{"Destination": "/work", "Source": source}],
+            })
+        };
+        assert!(works_in(&container("/work/jobs/9", "C:/Users/x/projects/p1"), root, "jobs/9"));
+        // Docker reports the path the way it was given: either separator, either case.
+        assert!(works_in(&container("/work/jobs/9", "C:\\Users\\X\\Projects\\p1"), root, "jobs\\9"));
+        // A different job of the same project, and the same job of another project.
+        assert!(!works_in(&container("/work/jobs/10", "C:/Users/x/projects/p1"), root, "jobs/9"));
+        assert!(!works_in(&container("/work/jobs/9", "C:/Users/x/projects/p2"), root, "jobs/9"));
+        // Mounted somewhere else: not this project's folder.
+        let elsewhere = serde_json::json!({
+            "Name": "/other",
+            "Config": {"WorkingDir": "/work/jobs/9"},
+            "Mounts": [{"Destination": "/data", "Source": "C:/Users/x/projects/p1"}],
+        });
+        assert!(!works_in(&elsewhere, root, "jobs/9"));
     }
 
     /// Needs Docker and the image; run with `cargo test -p jobs -- --ignored`.

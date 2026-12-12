@@ -27,6 +27,9 @@ and accept an optional `entity` argument (name or index) to target another one. 
 structures, move_entity to pose a partner (e.g. as a docking starting position) and export_pose to save posed coordinates. \
 Cavities, docking poses and split-off ligands are attached to their protein: moving the protein moves them and the docking \
 box with it, so they stay aligned; reset_position puts an object back where it belongs. \
+Each structure arrives in its own file coordinates, so several of them can land on top of each other or far apart: \
+arrange_scene lays them out side by side when the user wants to see them all at once. Do not call it when the \
+objects are meant to share a frame (after align_entities, or a complex being built), where their positions are the result. \
 For protein-protein docking, first call describe_docking_options, then ask the user whether they know where the partners meet \
 (already placed; around a region they can select in the viewer; or unknown). Rosetta refines and scores interfaces well but cannot search \
 very large pairs from scratch, so for those the plan is FRODOCK first and Rosetta on its best poses. Offer configure_protein_docking to \
@@ -104,6 +107,7 @@ fn base_specs() -> Vec<ToolSpec> {
         spec("list_entities", "List the entities in the scene with their index, structure, frame count and whether they are moved.", no_args()),
         spec("remove_entity", "Remove one entity from the scene (the active one unless `entity` says otherwise). Objects attached to it stay, detached; the user can undo.", no_args()),
         spec("reset_position", "Put an entity back where it belongs: in its place on the protein it is attached to, or at its file coordinates. What is attached to it comes along.", no_args()),
+        spec("arrange_scene", "Lay the scene out side by side: a grid of the visible objects, in the order they were added, with nothing overlapping, and the camera moved to show them all. Attached results (ligands, cavities, poses) travel with their protein. One undo step. Use it when structures arrive piled up or far apart; not when their relative positions are the point.", no_args()),
         spec("search_pubmed", "Search the literature in PubMed. Returns title, journal, year, authors, DOI and the start of the abstract for each match, with the PMID to cite. Only the query text is sent to NCBI: use public terms, never private project details. Use PubMed field tags to narrow (\"KRAS[Title] AND covalent\").",
             json!({ "type": "object", "properties": {
                 "query": { "type": "string" },
@@ -175,6 +179,10 @@ fn base_specs() -> Vec<ToolSpec> {
                 "source": { "type": "string", "enum": ["auto", "pdb", "alphafold"] }
             } })),
         spec("split_ligand", "Split the bound ligand off a complex (like 1HSG with indinavir) into its own entity, leaving the protein as another. Docking, measuring against the protein and contacts need the ligand as a separate entity. The protein's attached results move to the new protein entity.", no_args()),
+        spec("build_assembly", "Build the biological assembly the entity's file describes (PDB REMARK 350 BIOMT, or the mmCIF assembly tables): e.g. the stacked layers of a cryo-EM fibril, or the subunits of an oligomer whose entry stores one copy. The result is saved to the project as a new structure and replaces the entity in the scene; results attached to it follow. Reports copies, chains, atoms and, for a helical assembly, the rise and twist between layers.",
+            json!({ "type": "object", "properties": {
+                "assembly": { "type": "string", "description": "Assembly id from the file, e.g. \"1\" (default: the first that adds copies)" }
+            } })),
         spec("add_molecule", "Add a small molecule from a SMILES string: RDKit builds one 3D shape with hydrogens (Docker; first use downloads the AutoDock image). It becomes a new entity, not placed in any binding site; set the docking box on the protein before docking it.",
             json!({ "type": "object", "properties": {
                 "smiles": { "type": "string", "description": "One molecule, e.g. CC(=O)Oc1ccccc1C(=O)O" },
@@ -645,6 +653,20 @@ impl Workspace {
                     if attached > 0 { format!("; {attached} attached object(s) moved with it") } else { String::new() }
                 ))
             }
+            "build_assembly" => {
+                let index = viewer.read(cx).active_index().context("the scene is empty")?;
+                let id = viewer.read(cx).entities()[index].structure_id.context("this entity is not kept in the project")?;
+                let found = self.assemblies_of(id);
+                anyhow::ensure!(!found.is_empty(), "the file describes no assembly beyond the deposited model");
+                let which = match args["assembly"].as_str().map(str::trim).filter(|a| !a.is_empty()) {
+                    Some(wanted) => found.iter().position(|a| a.id == wanted).with_context(|| {
+                        let ids: Vec<&str> = found.iter().map(|a| a.id.as_str()).collect();
+                        format!("no assembly {wanted}; the file has {}", ids.join(", "))
+                    })?,
+                    None => 0,
+                };
+                self.try_build_assembly(index, which, cx)
+            }
             "split_ligand" => {
                 let index = viewer.read(cx).active_index().context("the scene is empty")?;
                 self.try_split_ligand(index, cx)
@@ -671,6 +693,15 @@ impl Workspace {
                 let index = viewer.read(cx).active_index().context("the scene is empty")?;
                 viewer.update(cx, |v, cx| v.reset_position(index, cx));
                 Ok(format!("{} is back in its place", viewer.read(cx).entities()[index].name))
+            }
+            "arrange_scene" => {
+                let placed = viewer.update(cx, |v, cx| v.arrange_scene(cx));
+                let names: Vec<String> =
+                    viewer.read(cx).arrangeable().iter().map(|&i| viewer.read(cx).entities()[i].name.clone()).collect();
+                Ok(match placed {
+                    0 => "nothing to arrange: the scene holds one object at most".to_string(),
+                    n => format!("{n} objects laid out side by side, in this order: {}", names.join(", ")),
+                })
             }
             "export_pose" => {
                 let index = viewer.read(cx).active_index().context("the scene is empty")?;

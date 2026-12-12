@@ -32,6 +32,17 @@ pub fn pad_short_atom_lines(text: &str) -> String {
         if line.starts_with("MODEL") || line.starts_with("ENDMDL") {
             chains = ChainSplitter::default();
         }
+        // Cryo-EM entries carry a placeholder unit cell (1 Å, P 1) and leave
+        // its Z value (columns 67-70) blank, which a strict reader refuses.
+        // The field is optional, so a blank or unreadable one is cut off.
+        if line.starts_with("CRYST1")
+            && let Some(z) = line.get(66..)
+            && z.trim().parse::<usize>().is_err()
+        {
+            out.push_str(line[..66].trim_end());
+            out.push('\n');
+            continue;
+        }
         let is_atom = line.starts_with("ATOM") || line.starts_with("HETATM");
         let relabelled = is_atom.then(|| chains.relabel(line)).flatten();
         let line: &str = relabelled.as_deref().unwrap_or(line);
@@ -427,6 +438,25 @@ END
         assert!(parts[0].starts_with("HEADER x\n") && parts[1].starts_with("HEADER x\n"));
         assert_eq!(parts[1].lines().filter(|l| l.starts_with("ATOM") || l.starts_with("HETATM")).count(), 5);
         assert!(split_models("ATOM      1  N   ALA A   1       0.0   0.0   0.0\n").is_none());
+    }
+
+    /// Cryo-EM entries such as 8A9L leave the CRYST1 Z value blank.
+    #[test]
+    fn blank_cryst1_z_still_loads() {
+        let text = concat!(
+            "CRYST1    1.000    1.000    1.000  90.00  90.00  90.00 P 1                      \n",
+            "ATOM      1  N   MET A   1      11.104  13.207   2.100  1.00 20.00           N  \n",
+            "ATOM      2  CA  MET A   1      12.560  13.300   2.200  1.00 20.00           C  \n",
+            "END\n",
+        );
+        let dir = std::env::temp_dir().join("openmols-cryst1-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cryoem.pdb");
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(load(&path).unwrap().atoms.len(), 2);
+        // A Z value that is there is left alone.
+        let kept = pad_short_atom_lines("CRYST1   50.000   60.000   70.000  90.00  90.00  90.00 P 21 21 21    4\n");
+        assert!(kept.trim_end().ends_with("   4"));
     }
 
     #[test]

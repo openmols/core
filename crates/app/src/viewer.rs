@@ -9,6 +9,7 @@
 //!
 //! Everything the panels and the LLM tools need is a public method here.
 
+use crate::arrange;
 use crate::annotations::{self, Annotation, AtomRef, BoxAnchor, MeasureMode};
 use crate::links::{self, Link};
 use crate::torsion::{self, Torsion};
@@ -884,6 +885,62 @@ impl Viewer {
         }
     }
 
+    /// The world bounding sphere of `index` and everything attached to it,
+    /// which moves with it.
+    fn group_sphere(&self, index: usize) -> arrange::Item {
+        let members: Vec<(Vec3, f32)> = std::iter::once(index)
+            .chain(links::followers(&self.entities, index))
+            .filter_map(|i| self.entities.get(i))
+            .map(|e| {
+                let (c, r) = e.structure.bounding_sphere();
+                (e.transform.transform_point3(c), r)
+            })
+            .collect();
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for (c, r) in &members {
+            lo = lo.min(*c - Vec3::splat(*r));
+            hi = hi.max(*c + Vec3::splat(*r));
+        }
+        let center = (lo + hi) * 0.5;
+        let radius = members.iter().fold(0.0f32, |m, (c, r)| m.max(c.distance(center) + r));
+        arrange::Item { center, radius: radius.max(1.0) }
+    }
+
+    /// The objects [`Self::arrange_scene`] would place: the visible ones that
+    /// nothing else carries. Fewer than two means there is nothing to tidy.
+    pub fn arrangeable(&self) -> Vec<usize> {
+        (0..self.entities.len())
+            .filter(|&i| self.entities[i].visible && links::leader_of(&self.entities, i).is_none())
+            .collect()
+    }
+
+    /// Lay the scene out side by side, in the order the objects were added, and
+    /// look at the result. One undo step for the whole move.
+    ///
+    /// Each object keeps whatever is attached to it — a docked ligand stays in
+    /// its pocket, a cavity on its protein. Hidden objects are left alone, and
+    /// so is a scene with nothing to separate. Returns how many moved.
+    pub fn arrange_scene(&mut self, cx: &mut Context<Self>) -> usize {
+        let groups = self.arrangeable();
+        if groups.len() < 2 {
+            return 0;
+        }
+        let items: Vec<arrange::Item> = groups.iter().map(|&i| self.group_sphere(i)).collect();
+        let places = arrange::grid(&items);
+        let before: Vec<(String, Mat4)> = self.entities.iter().map(|e| (e.name.clone(), e.transform)).collect();
+        for ((&group, item), place) in groups.iter().zip(&items).zip(places) {
+            let to = Mat4::from_translation(place - item.center) * self.entities[group].transform;
+            for (i, t) in links::moved(&self.entities, group, to) {
+                self.place(i, t);
+            }
+        }
+        self.record_move(before);
+        self.reset_camera();
+        cx.emit(ViewerEvent::SceneChanged);
+        cx.notify();
+        groups.len()
+    }
+
     pub fn is_offset(&self, index: usize) -> bool {
         links::is_offset(&self.entities, index)
     }
@@ -1101,8 +1158,8 @@ impl Viewer {
         let e = self.entities.get_mut(index).ok_or_else(|| anyhow::anyhow!("no entity {index}"))?;
         let s = Arc::make_mut(&mut e.structure);
         anyhow::ensure!(s.frames.len() > 1, "entity has a single frame");
-        let ca: Vec<usize> = (0..s.residues.len()).filter_map(|r| s.residue_atom(r, "CA")).collect();
-        anyhow::ensure!(ca.len() >= 3, "fewer than 3 Cα atoms");
+        let ca: Vec<usize> = (0..s.residues.len()).filter_map(|r| s.trace_atom(r)).collect();
+        anyhow::ensure!(ca.len() >= 3, "fewer than 3 backbone atoms");
         let reference = reference.min(s.frames.len() - 1);
         let target: Vec<Vec3> = ca.iter().map(|&a| s.frames[reference][a]).collect();
         let mut total = 0.0;

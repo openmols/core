@@ -5,13 +5,24 @@ when there is one.
 
 run.json (crates/jobs/src/md.rs, RunSpec) names the system folder, the engine,
 the resolution and the lengths. While running, progress.json says how far it
-is; at the end the solute's trajectory is written as trajectory.dcd with
+is.
+
+Runs of this length outlive the machine's uptime, so every engine checkpoints
+and every run resumes: started again in a folder it has already run in, it
+carries on from the last checkpoint instead of starting over. A stage that
+finished is kept, and the lengths come from the files already there, so a
+resumed run cannot quietly become a different one. To change a run's length,
+run it in a new folder.
+
+At the end the solute's trajectory is written as trajectory.dcd with
 trajectory_top.pdb (molecules made whole; water and ions left out, lipids kept) for the app
 to load, next to the engine's own full-system files.
 """
 
+import contextlib
 import json
 import os
+import signal
 import shutil
 import subprocess
 import sys
@@ -21,6 +32,16 @@ import time
 from md_common import BuildError, run_main, step
 
 PROGRESS_FILE = "progress.json"
+# How often the engines write a checkpoint. A run killed between checkpoints (a sleeping
+# laptop, a Docker restart, a reboot) loses only the work since the last one, so this is
+# the most a crash can cost. GROMACS's own default is 15 minutes.
+CHECKPOINT_MINUTES = 2
+# CALVADOS checkpoints ten times per call to its own runner, whatever the length asked
+# for, so long runs are asked for in chunks of this many ns to keep that cost bounded.
+CALVADOS_CHUNK_NS = 50.0
+CALVADOS_CHECKPOINT = "restart.chk"
+# Exit code for a run stopped on request, which leaves a resumable folder behind.
+PAUSED_EXIT = 7
 TRAJECTORY = "trajectory.dcd"
 TRAJECTORY_TOPOLOGY = "trajectory_top.pdb"
 NOT_SOLUTE = {"HOH", "WAT", "SOL", "W", "NA", "CL", "Na+", "Cl-", "SOD", "CLA", "K", "POT", "TIP3"}
@@ -134,43 +155,58 @@ def run_openmm(spec, system, topology, positions, progress, martini=False):
     progress.update(platform=platform.getName())
     step(f"OpenMM on {platform.getName()}")
     sim = app.Simulation(topology, system, integrator, platform)
-    sim.context.setPositions(positions)
-    step("minimising")
-    progress.update(phase="minimising")
-    sim.minimizeEnergy(maxIterations=5000)
-    sim.context.setVelocitiesToTemperature(temperature)
-
     steps_per_ns = int(round(1000.0 / dt))
     chunk = max(1, steps_per_ns // 20)
     equil = int(spec["equilibration_ns"] * steps_per_ns)
-    if equil:
+    # A checkpoint from a killed run in this folder: carry on from it instead of starting over.
+    resumed = os.path.exists("md.chk")
+    if resumed:
+        sim.loadCheckpoint("md.chk")
+        if restraint_index is not None and sim.currentStep >= equil:
+            sim.context.setParameter("k", 0.0)  # equilibration was over: restraints were already released
+        step(f"resuming from md.chk at {sim.currentStep * dt / 1000:.3f} ns")
+    else:
+        sim.context.setPositions(positions)
+        step("minimising")
+        progress.update(phase="minimising")
+        sim.minimizeEnergy(maxIterations=5000)
+        sim.context.setVelocitiesToTemperature(temperature)
+
+    # Every length below counts steps from the start of the run, so a resumed run and a
+    # fresh one are the same arithmetic: sim.currentStep says where we are.
+    if sim.currentStep < equil:
         step(f"equilibrating {spec['equilibration_ns']} ns" + (" with the solute restrained" if restraint_index is not None else ""))
         progress.update(phase="equilibrating")
-        done = 0
-        while done < equil:
-            n = min(chunk, equil - done)
-            sim.step(n)
-            done += n
-            progress.update(phase="equilibrating", done_ns=round(done / steps_per_ns, 3))
+        while sim.currentStep < equil:
+            sim.step(min(chunk, equil - sim.currentStep))
+            progress.update(phase="equilibrating", done_ns=round(sim.currentStep * dt / 1000, 3))
+            if _stopping:
+                sim.saveCheckpoint("md.chk")
+                raise Paused(f"equilibration stopped at {round(sim.currentStep * dt / 1000, 3)} ns")
         if restraint_index is not None:
             sim.context.setParameter("k", 0.0)
 
-    prod = int(spec["production_ns"] * steps_per_ns)
+    target = equil + int(spec["production_ns"] * steps_per_ns)
     every = max(1, steps_per_ns // spec["frames_per_ns"])
-    sim.reporters.append(app.DCDReporter("full.dcd", every))
-    sim.reporters.append(app.StateDataReporter("md.log", every, step=True, time=True, potentialEnergy=True,
-                                                temperature=True, volume=True, speed=True, separator="\t"))
-    sim.reporters.append(app.CheckpointReporter("md.chk", every * 50))
-    with open("full_top.pdb", "w") as f:
-        app.PDBFile.writeFile(topology, sim.context.getState(getPositions=True).getPositions(), f, keepIds=True)
+    # Appending only once there is something to append to: a run killed before its first
+    # frame has a checkpoint but no trajectory.
+    append = resumed and os.path.exists("full.dcd")
+    sim.reporters.append(app.DCDReporter("full.dcd", every, append=append))
+    sim.reporters.append(app.StateDataReporter(open("md.log", "a" if append else "w"), every, step=True, time=True,
+                                                potentialEnergy=True, temperature=True, volume=True, speed=True, separator="\t"))
+    # A checkpoint with every frame: a kill then costs one frame, not the run.
+    sim.reporters.append(app.CheckpointReporter("md.chk", every))
+    if not os.path.exists("full_top.pdb"):
+        with open("full_top.pdb", "w") as f:
+            app.PDBFile.writeFile(topology, sim.context.getState(getPositions=True).getPositions(), f, keepIds=True)
     step(f"production {spec['production_ns']} ns, {spec['frames_per_ns']} frames per ns")
-    done = 0
-    base = spec["equilibration_ns"]
-    while done < prod:
-        n = min(chunk, prod - done)
-        sim.step(n)
-        done += n
-        progress.update(phase="production", done_ns=round(base + done / steps_per_ns, 3))
+    while sim.currentStep < target:
+        sim.step(min(chunk, target - sim.currentStep))
+        progress.update(phase="production", done_ns=round(sim.currentStep * dt / 1000, 3))
+        if _stopping:
+            # A checkpoint goes out with every frame, so this loses nothing.
+            sim.saveCheckpoint("md.chk")
+            raise Paused(f"production stopped at {round(sim.currentStep * dt / 1000, 3)} ns")
     return "full.dcd", "full_top.pdb"
 
 
@@ -265,12 +301,55 @@ continuation = {continuation}
 """
 
 
+# ------------------------------------------------------------------- stopping on request
+
+class Paused(Exception):
+    """The run was asked to stop and has put its checkpoint away."""
+
+
+_engine = None
+_stopping = False
+
+
+def on_term(signum, _frame):
+    """`docker stop`, passed on to the engine.
+
+    This script is PID 1 in its container, and the kernel drops signals to PID 1 that
+    have no handler: without this, a stop can only kill the run, throwing away everything
+    since the last periodic checkpoint. GROMACS answers TERM by finishing the step it is
+    on, writing its checkpoint and exiting, which is exactly what pausing wants.
+    """
+    global _stopping
+    _stopping = True
+    step(f"stop requested (signal {signum}): letting the engine write its checkpoint")
+    if _engine is not None and _engine.poll() is None:
+        with contextlib.suppress(ProcessLookupError):
+            _engine.send_signal(signal.SIGTERM)
+
+
+def listen_for_stop():
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(ValueError, OSError):  # not the main thread, or not supported
+            signal.signal(sig, on_term)
+
+
 def gmx(args, what):
-    result = subprocess.run(["gmx", *args], capture_output=True, text=True)
-    if result.returncode != 0:
-        tail = [l for l in (result.stderr or "").splitlines() if l.strip()][-8:]
+    """Run a GROMACS command, as a child this script can pass a stop signal to."""
+    global _engine
+    _engine = subprocess.Popen(["gmx", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        out, err = _engine.communicate()
+        code = _engine.returncode
+    finally:
+        _engine = None
+    if _stopping:
+        # mdrun answers TERM by checkpointing and exiting non-zero: a stop we asked for,
+        # not a failure, and the only way to tell them apart is that we asked.
+        raise Paused(f"{what} stopped on request")
+    if code != 0:
+        tail = [l for l in (err or "").splitlines() if l.strip()][-8:]
         raise BuildError(f"GROMACS {what} failed: " + " | ".join(tail))
-    return result
+    return subprocess.CompletedProcess(args, code, out, err)
 
 
 def watch_gromacs(log, progress, phase, base_ns, dt_ps, stop):
@@ -292,9 +371,19 @@ def mdrun(name, progress, phase, base_ns, dt_ps):
     stop = threading.Event()
     watcher = threading.Thread(target=watch_gromacs, args=(f"{name}.log", progress, phase, base_ns, dt_ps, stop), daemon=True)
     watcher.start()
+    # mdrun picks the GPU itself when one is visible; -update gpu only where supported.
+    args = ["mdrun", "-deffnm", name, "-cpt", str(CHECKPOINT_MINUTES)]
+    if os.path.exists(f"{name}.cpt"):
+        # A killed run (a sleeping laptop, a Docker restart, a reboot) carries on from its checkpoint.
+        step(f"resuming {phase} from {name}.cpt")
+        args += ["-cpi", f"{name}.cpt"]
     try:
-        # mdrun picks the GPU itself when one is visible; -update gpu only where supported.
-        gmx(["mdrun", "-deffnm", name], f"mdrun ({phase})")
+        gmx(args, f"mdrun ({phase})")
+    except Paused:
+        # Said again with the ns, which only this function knows.
+        raise Paused(
+            f"{phase} stopped at {progress.data.get('done_ns')} ns of {progress.data.get('total_ns')} ns"
+        ) from None
     finally:
         stop.set()
         watcher.join()
@@ -325,28 +414,50 @@ def run_gromacs(spec, progress):
                   vdw_modifier="force-switch" if charmm else "potential-shift", rvdw_switch="1.0" if charmm else "0")
     if not martini and spec["timestep_fs"] > 2.5:
         raise BuildError("a 4 fs step needs heavy hydrogens, which this version adds for OpenMM only: use 2 fs with GROMACS")
-    step("minimising")
-    progress.update(phase="minimising")
-    gmx(["grompp", "-f", "em.mdp", "-c", "conf.gro", "-p", "topol.top", "-o", "em.tpr", "-maxwarn", "2"], "grompp (minimisation)")
-    gmx(["mdrun", "-deffnm", "em"], "minimisation")
+    # A stage whose final structure is already there was finished by an earlier attempt in
+    # this folder: keep it, and let mdrun carry on from the checkpoint of the stage that
+    # was interrupted. A .tpr is kept too, so a resumed run cannot silently change length.
+    if os.path.exists("em.log"):
+        step("minimisation: already done here, keeping em.gro")
+    elif os.path.exists("em.gro"):
+        # Copied from the build folder, where the same system was minimised as its check.
+        step("minimisation: using the build's minimised em.gro")
+    else:
+        step("minimising")
+        progress.update(phase="minimising")
+        gmx(["grompp", "-f", "em.mdp", "-c", "conf.gro", "-p", "topol.top", "-o", "em.tpr", "-maxwarn", "2"], "grompp (minimisation)")
+        gmx(["mdrun", "-deffnm", "em"], "minimisation")
     start = "em.gro"
     base = 0.0
     if spec["equilibration_ns"] > 0:
-        steps = int(spec["equilibration_ns"] * steps_per_ns)
-        with open("eq.mdp", "w", encoding="utf-8") as f:
-            f.write("define = -DPOSRES\n" + template.format(nsteps=steps, nstout=nstout * 10, gen_vel="yes", continuation="no", **common))
-        gmx(["grompp", "-f", "eq.mdp", "-c", start, "-r", start, "-p", "topol.top", "-o", "eq.tpr", "-maxwarn", "2"], "grompp (equilibration)")
-        step(f"equilibrating {spec['equilibration_ns']} ns with the solute restrained")
-        mdrun("eq", progress, "equilibrating", 0.0, dt)
+        if os.path.exists("eq.gro"):
+            step("equilibration: already done, keeping eq.gro")
+        else:
+            steps = int(spec["equilibration_ns"] * steps_per_ns)
+            with open("eq.mdp", "w", encoding="utf-8") as f:
+                # martinize2 writes Martini restraints with a POSRES_FC macro: define its force constant.
+                define = "-DPOSRES -DPOSRES_FC=1000" if martini else "-DPOSRES"
+                # Equilibration is short: write at least ten times over it, or it reports nothing at all.
+                eq_common = dict(common, nstlog=max(1, min(nstout * 10, steps // 10)))
+                f.write(f"define = {define}\n" + template.format(nsteps=steps, nstout=nstout * 10, gen_vel="yes",
+                                                                 continuation="no", **eq_common))
+            if not os.path.exists("eq.tpr"):
+                gmx(["grompp", "-f", "eq.mdp", "-c", start, "-r", start, "-p", "topol.top", "-o", "eq.tpr", "-maxwarn", "2"], "grompp (equilibration)")
+            step(f"equilibrating {spec['equilibration_ns']} ns with the solute restrained")
+            mdrun("eq", progress, "equilibrating", 0.0, dt)
         start, base = "eq.gro", spec["equilibration_ns"]
-    steps = int(spec["production_ns"] * steps_per_ns)
-    with open("md.mdp", "w", encoding="utf-8") as f:
-        f.write(template.format(nsteps=steps, nstout=nstout, gen_vel="no" if base else "yes",
-                                continuation="yes" if base and not martini else "no", **common))
-    gmx(["grompp", "-f", "md.mdp", "-c", start, "-p", "topol.top", "-o", "md.tpr", "-maxwarn", "2"]
-        + (["-t", "eq.cpt"] if base else []), "grompp (production)")
-    step(f"production {spec['production_ns']} ns")
-    mdrun("md", progress, "production", base, dt)
+    if os.path.exists("md.gro"):
+        step("production: already done, keeping md.gro")
+    else:
+        steps = int(spec["production_ns"] * steps_per_ns)
+        with open("md.mdp", "w", encoding="utf-8") as f:
+            f.write(template.format(nsteps=steps, nstout=nstout, gen_vel="no" if base else "yes",
+                                    continuation="yes" if base and not martini else "no", **common))
+        if not os.path.exists("md.tpr"):
+            gmx(["grompp", "-f", "md.mdp", "-c", start, "-p", "topol.top", "-o", "md.tpr", "-maxwarn", "2"]
+                + (["-t", "eq.cpt"] if base else []), "grompp (production)")
+        step(f"production {spec['production_ns']} ns")
+        mdrun("md", progress, "production", base, dt)
     # Molecules whole across the box edge, for viewing.
     gmx_stdin(["trjconv", "-s", "md.tpr", "-f", "md.xtc", "-o", "md_whole.xtc", "-pbc", "mol"], "0\n", "trjconv")
     gmx_stdin(["trjconv", "-s", "md.tpr", "-f", start, "-o", "md_top.pdb", "-pbc", "mol"], "0\n", "trjconv (topology)")
@@ -375,6 +486,16 @@ def gmx_stdin(args, stdin, what):
 # --------------------------------------------------------------------------- CALVADOS
 
 
+def calvados_done_steps(log):
+    """Steps already in CALVADOS's log: where a resumed run carries on from. Its step
+    counter comes back with the checkpoint, so these are counted from the start."""
+    try:
+        lines = [l for l in open(log, encoding="utf-8").read().splitlines() if l and not l.startswith("#")]
+        return int(lines[-1].split("\t")[0]) if lines else 0
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
 def run_calvados(spec, progress):
     import yaml
 
@@ -383,11 +504,14 @@ def run_calvados(spec, progress):
     config = yaml.safe_load(open(config_path, encoding="utf-8"))
     steps_per_ns = 100_000  # 10 fs, fixed by CALVADOS
     total = spec["production_ns"] + spec["equilibration_ns"]
-    config["steps"] = int(total * steps_per_ns)
+    total_steps = int(total * steps_per_ns)
     config["wfreq"] = max(1, steps_per_ns // spec["frames_per_ns"])
     config["logfreq"] = config["wfreq"]
     config["temp"] = float(spec["temperature_k"])
-    config["restart"] = None
+    # CALVADOS restarts from a checkpoint of its own when one is there, and appends to the
+    # trajectory and log; without the file it starts fresh and says so.
+    config["restart"] = "checkpoint"
+    config["frestart"] = CALVADOS_CHECKPOINT
     config["random_number_seed"] = None
     try:
         import openmm as mm
@@ -401,10 +525,13 @@ def run_calvados(spec, progress):
         config["platform"] = "CPU"
         config["threads"] = max(1, os.cpu_count() or 1)
     progress.update(platform=f"CALVADOS on {config['platform']}")
-    with open(config_path, "w", encoding="utf-8") as f:
-        yaml.safe_dump(config, f, sort_keys=False)
     sysname = config["sysname"]
-    log = os.path.join(folder, f"{sysname}.log")
+    log = os.path.abspath(os.path.join(folder, f"{sysname}.log"))  # read after os.chdir(folder) below
+    checkpoint = os.path.join(folder, CALVADOS_CHECKPOINT)
+    # CALVADOS refuses a checkpoint with no trajectory to append to; that pair can only
+    # come from a run killed before its first frame, and starting over is the way out.
+    if os.path.exists(checkpoint) and not os.path.exists(os.path.join(folder, f"{sysname}.dcd")):
+        os.remove(checkpoint)
     stop = threading.Event()
 
     def watch():
@@ -422,13 +549,30 @@ def run_calvados(spec, progress):
     watcher.start()
     here = os.getcwd()
     step(f"CALVADOS {total} ns on {config['platform']}")
-    os.chdir(folder)
     try:
         from calvados import sim
 
-        sim.run(path=".", fconfig="config.yaml", fcomponents="components.yaml")
+        while True:
+            done = calvados_done_steps(log)
+            left = total_steps - done
+            if left <= 0:
+                break
+            if done:
+                step(f"resuming CALVADOS from {CALVADOS_CHECKPOINT} at {done / steps_per_ns:.3f} ns")
+            config["steps"] = int(min(CALVADOS_CHUNK_NS * steps_per_ns, left))
+            with open(config_path, "w", encoding="utf-8") as f:
+                yaml.safe_dump(config, f, sort_keys=False)
+            os.chdir(folder)
+            try:
+                sim.run(path=".", fconfig="config.yaml", fcomponents="components.yaml")
+            finally:
+                os.chdir(here)
+            if calvados_done_steps(log) <= done:
+                raise BuildError(f"CALVADOS stopped making progress at {done / steps_per_ns:.3f} ns of {total} ns")
+            if _stopping:
+                # CALVADOS runs in this process, so a stop waits for the chunk it is on.
+                raise Paused(f"CALVADOS stopped at {calvados_done_steps(log) / steps_per_ns:.3f} ns of {total} ns")
     finally:
-        os.chdir(here)
         stop.set()
         watcher.join()
     if spec["equilibration_ns"] > 0:
@@ -457,28 +601,119 @@ def write_app_trajectory(trajectory, topology, spec, skip_ns):
         solute.image_molecules(inplace=True)
     except Exception:  # noqa: BLE001 - CG topologies without bonds: leave as written
         pass
+    split_chains(solute)
     solute.save_dcd(TRAJECTORY)
     solute[0].save_pdb(TRAJECTORY_TOPOLOGY)
     return solute.n_frames, solute.n_atoms
 
 
+# A Martini backbone bond is 0.35 nm; nothing within one chain comes close to this.
+CHAIN_BREAK_NM = 0.8
+
+
+def split_chains(traj):
+    """Give each protein chain its own chain id, in place.
+
+    GROMACS writes no chain column, so a fibril of eight stacked copies arrives as one
+    chain: the app then paints it one colour and can draw the trace from the end of one
+    layer into the start of the next. Consecutive residues of one chain are a bond apart,
+    so a long jump between them is a chain break. Residues with no backbone bead (lipids,
+    ligands) are left together after the protein, each already its own residue.
+    """
+    import mdtraj
+
+    top = traj.topology
+    if top.n_chains > 1:
+        return  # the engine already told us the chains
+    xyz = traj.xyz[0]
+
+    def bead(residue):
+        for atom in residue.atoms:
+            if atom.name in ("BB", "CA"):
+                return xyz[atom.index]
+        return None
+
+    fresh = mdtraj.Topology()
+    chain = fresh.add_chain()
+    previous = None
+    for residue in top.residues:
+        here = bead(residue)
+        if previous is not None and (here is None or ((here - previous) ** 2).sum() ** 0.5 > CHAIN_BREAK_NM):
+            chain = fresh.add_chain()
+        new = fresh.add_residue(residue.name, chain, residue.resSeq)
+        for atom in residue.atoms:
+            fresh.add_atom(atom.name, atom.element, new)
+        previous = here
+    if fresh.n_chains > 1:
+        step(f"chains: {fresh.n_chains} found by backbone breaks (the file carried none)")
+    traj.topology = fresh
+
+
+def snapshot(spec):
+    """The frames written so far, for the app to load, while the run goes on.
+
+    Nothing of the run's own is touched: the trajectory is copied before it is read (the
+    engine is appending to it, and the last frame may be half written), and only
+    `trajectory.dcd`, `trajectory_top.pdb` and `snapshot.json` are written.
+    """
+    folder = spec["system_dir"]
+    if spec["resolution"] == "calvados":
+        import yaml
+
+        sysname = yaml.safe_load(open(os.path.join(folder, "config.yaml"), encoding="utf-8"))["sysname"]
+        trajectory, topology = os.path.join(folder, f"{sysname}.dcd"), os.path.join(folder, "top.pdb")
+    elif spec["engine"] == "gromacs":
+        if not os.path.exists("md.xtc"):
+            raise BuildError("no frames yet: production has not started")
+        shutil.copy("md.xtc", "snapshot.xtc")  # a still copy of a file being appended to
+        gmx_stdin(["trjconv", "-s", "md.tpr", "-f", "snapshot.xtc", "-o", "snapshot_whole.xtc", "-pbc", "mol"],
+                  "0\n", "trjconv (snapshot)")
+        if not os.path.exists("md_top.pdb"):
+            start = "eq.gro" if os.path.exists("eq.gro") else "em.gro"
+            gmx_stdin(["trjconv", "-s", "md.tpr", "-f", start, "-o", "md_top.pdb", "-pbc", "mol"], "0\n", "trjconv (topology)")
+        trajectory, topology = "snapshot_whole.xtc", "md_top.pdb"
+    else:
+        if not os.path.exists("full.dcd"):
+            raise BuildError("no frames yet: production has not started")
+        shutil.copy("full.dcd", "snapshot.dcd")
+        trajectory, topology = "snapshot.dcd", "full_top.pdb"
+    frames, atoms = write_app_trajectory(trajectory, topology, spec, 0.0)
+    done = json.load(open(PROGRESS_FILE, encoding="utf-8")) if os.path.exists(PROGRESS_FILE) else {}
+    with open("snapshot.json", "w", encoding="utf-8") as f:
+        json.dump({"frames": frames, "atoms": atoms, "done_ns": done.get("done_ns"),
+                   "total_ns": done.get("total_ns"), "trajectory": TRAJECTORY,
+                   "topology": TRAJECTORY_TOPOLOGY}, f, indent=2)
+    step(f"{frames} frames of {atoms} atoms, to {done.get('done_ns', '?')} ns")
+
+
 def main():
     spec = json.load(open(sys.argv[1] if len(sys.argv) > 1 else "run.json", encoding="utf-8"))
+    if "--snapshot" in sys.argv:
+        snapshot(spec)
+        return
+    listen_for_stop()
     total = spec["equilibration_ns"] + spec["production_ns"]
     progress = Progress(total)
     progress.update()
     started = time.time()
     resolution, engine = spec["resolution"], spec["engine"]
     skip = 0.0
-    if resolution == "calvados":
-        trajectory, topology = run_calvados(spec, progress)
-        skip = spec["equilibration_ns"]
-    elif engine == "gromacs":
-        trajectory, topology = run_gromacs(spec, progress)
-    elif resolution == "martini3":
-        trajectory, topology = openmm_martini(spec, progress)
-    else:
-        trajectory, topology = openmm_all_atom(spec, progress)
+    try:
+        if resolution == "calvados":
+            trajectory, topology = run_calvados(spec, progress)
+            skip = spec["equilibration_ns"]
+        elif engine == "gromacs":
+            trajectory, topology = run_gromacs(spec, progress)
+        elif resolution == "martini3":
+            trajectory, topology = openmm_martini(spec, progress)
+        else:
+            trajectory, topology = openmm_all_atom(spec, progress)
+    except Paused as paused:
+        # Not a failure: this folder is ready to be taken up again. A code of its own, so a
+        # pause is told from a crash even when it was not the app that asked for one.
+        progress.update(phase="paused")
+        step(f"paused: {paused}. Resume carries on from the checkpoint in this folder")
+        sys.exit(PAUSED_EXIT)
     frames, atoms = write_app_trajectory(trajectory, topology, spec, skip)
     hours = (time.time() - started) / 3600
     progress.update(phase="done", done_ns=total)

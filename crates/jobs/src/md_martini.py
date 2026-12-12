@@ -44,8 +44,8 @@ def tool(name):
     raise BuildError(f"{name} is not installed in this image")
 
 
-def run(cmd, what, cwd=OUTPUT_DIR, stdin=None):
-    result = subprocess.run(cmd, cwd=cwd, input=stdin, capture_output=True, text=True)
+def run(cmd, what, cwd=OUTPUT_DIR, stdin=None, env=None):
+    result = subprocess.run(cmd, cwd=cwd, input=stdin, capture_output=True, text=True, env=env)
     if result.returncode != 0:
         lines = [l for l in (result.stderr + "\n" + result.stdout).splitlines() if l.strip()]
         raise BuildError(f"{what} failed: " + " | ".join(lines[-8:]))
@@ -114,6 +114,36 @@ def extent(pdb):
     return [(min(v), max(v)) for v in (xs, ys, zs)]
 
 
+PKG_RESOURCES_SHIM = '''"""Stand-in for pkg_resources, which setuptools 81 and later no longer ship.
+insane 1.2 only reads its data files through resource_stream."""
+import importlib.resources
+
+
+def resource_stream(package, name):
+    return importlib.resources.files(package).joinpath(name).open("rb")
+
+
+def resource_filename(package, name):
+    return str(importlib.resources.files(package).joinpath(name))
+'''
+
+
+def insane_env():
+    """The environment for insane: with a pkg_resources stand-in when the image lacks one."""
+    try:
+        import pkg_resources  # noqa: F401
+        return None
+    except ImportError:
+        pass
+    shim = os.path.abspath("pkg_shim")
+    os.makedirs(shim, exist_ok=True)
+    with open(os.path.join(shim, "pkg_resources.py"), "w", encoding="utf-8") as f:
+        f.write(PKG_RESOURCES_SHIM)
+    env = dict(os.environ)
+    env["PYTHONPATH"] = shim + os.pathsep + env.get("PYTHONPATH", "")
+    return env
+
+
 def insane(solute, spec, summary):
     cmd = tool("insane") + ["-f", solute, "-o", "insane.gro", "-p", "insane.top",
                             "-sol", "W", "-salt", str(spec["salt_molar"]), "-charge", "auto"]
@@ -143,7 +173,7 @@ def insane(solute, spec, summary):
         if spec["box_shape"] == "octahedron":
             summary.note("insane builds a rhombic dodecahedron, not a truncated octahedron: similar volume")
     step("insane: water, ions" + (" and membrane" if membrane else ""))
-    run(cmd, "insane")
+    run(cmd, "insane", env=insane_env())
 
 
 def read_molecules(top):

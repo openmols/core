@@ -8,7 +8,9 @@
 
 mod action_bar;
 mod add_molecule;
+mod assembly_ui;
 mod annotations;
+mod arrange;
 mod autodock_ui;
 mod build_panel;
 mod chat;
@@ -23,6 +25,7 @@ mod md_tools;
 mod measure_panel;
 mod network_tools;
 mod network_view;
+mod project_picker;
 mod search_tools;
 mod settings;
 mod tool_script;
@@ -61,6 +64,11 @@ fn main() {
     Application::new().with_assets(gpui_component_assets::Assets).run(move |cx: &mut App| {
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
+        // "secondary" is Ctrl on Windows and Linux, Cmd on macOS.
+        cx.bind_keys([
+            gpui::KeyBinding::new("secondary-n", project_picker::NewProject, None),
+            gpui::KeyBinding::new("secondary-o", project_picker::OpenProject, None),
+        ]);
 
         let bounds = Bounds::centered(None, size(px(1500.0), px(900.0)), cx);
         cx.open_window(

@@ -3822,6 +3822,7 @@ name = "molecule"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "flate2",
  "glam 0.30.10",
  "nalgebra",
  "pdbtbx",

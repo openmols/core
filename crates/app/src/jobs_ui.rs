@@ -28,6 +28,11 @@ use std::time::Duration;
 /// Per-residue measures stored beside a finished ensemble job, so filters on
 /// them work in a later session without recomputing RMSF over every frame.
 const PROPERTIES_FILE: &str = "residue_properties.json";
+
+/// Seconds an MD engine is given to write its checkpoint when a run is paused. GROMACS
+/// answers at the end of the step it is on, which takes a moment, not a minute; the
+/// allowance is generous so a loaded machine cannot cost the user their last two minutes.
+const PAUSE_GRACE_S: u32 = 120;
 /// Rows listed for cavities and poses, and for consensus pockets.
 const ROWS: usize = 12;
 const POCKET_ROWS: usize = 15;
@@ -216,11 +221,9 @@ fn residue_properties(structure: &molecule::Structure) -> ResidueProperties {
     properties
 }
 
-/// Superpose every frame onto the first on Cα atoms.
+/// Superpose every frame onto the first on the backbone trace (Cα, or `BB` for a bead model).
 fn fit_frames_in_place(structure: &mut molecule::Structure) {
-    let ca: Vec<usize> = (0..structure.residues.len())
-        .filter_map(|r| structure.residue_atom(r, "CA"))
-        .collect();
+    let ca: Vec<usize> = (0..structure.residues.len()).filter_map(|r| structure.trace_atom(r)).collect();
     if ca.len() < 3 || structure.frames.len() < 2 {
         return;
     }
@@ -367,37 +370,7 @@ impl Workspace {
                 }
             };
             this.update(cx, |ws, cx| {
-                let cancelled = ws.running.remove(&id).is_none();
-                let outcome = match result {
-                    _ if cancelled => Err(anyhow!("job {id} was cancelled")),
-                    Ok(0) => finish(ws, cx),
-                    Ok(code) => {
-                        // Say why, in the tool's words, so the person (or the assistant) can act on it.
-                        let why = ws
-                            .project
-                            .as_ref()
-                            .and_then(|p| p.job(id).ok().flatten().map(|j| p.job_path(&j).join("log.txt")))
-                            .and_then(|log| std::fs::read_to_string(log).ok())
-                            .and_then(|text| jobs::failure_reason(&text));
-                        Err(match why {
-                            Some(why) => anyhow!("job {id} failed: {why} (exit code {code}; full log in jobs/{id}/log.txt)"),
-                            None => anyhow!("job {id} exited with code {code}; see jobs/{id}/log.txt"),
-                        })
-                    }
-                    Err(e) => Err(e),
-                };
-                let (status, stored, reply) = match outcome {
-                    Ok((summary, value)) => ("done", value, Ok(summary)),
-                    Err(e) => (
-                        if cancelled { "cancelled" } else { "failed" },
-                        json!({ "error": format!("{e:#}") }),
-                        Err(e),
-                    ),
-                };
-                if let Some(project) = &ws.project {
-                    project.set_job_status(id, status, Some(&stored)).ok();
-                }
-                cx.notify();
+                let reply = ws.settle_job(id, result, finish, cx);
                 let _ = tx.send(reply);
             })
             .ok();
@@ -405,6 +378,118 @@ impl Workspace {
         .detach();
         cx.notify();
         rx
+    }
+
+    /// Follow a job already running in a container this app did not start.
+    ///
+    /// An MD run lasts days: the app that started it is usually long closed. Opening the
+    /// project again finds the container still working in the job's folder and takes it
+    /// over from here, so Cancel works and the finish step runs when it ends — the same
+    /// as if this app had started it.
+    pub(crate) fn attach_job(&mut self, id: Id, container: String, finish: Finish, cx: &mut Context<Self>) {
+        if let Some(project) = &self.project {
+            project.set_job_status(id, "running", None).ok();
+        }
+        self.running.insert(id, container.clone());
+        cx.spawn(async move |this, cx| {
+            let (done_tx, mut done_rx) = oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = done_tx.send(jobs::wait(&container));
+            });
+            let result = loop {
+                match done_rx.try_recv() {
+                    Ok(Some(r)) => break r,
+                    Ok(None) => {}
+                    Err(_) => break Err(anyhow!("job watcher stopped unexpectedly")),
+                }
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            };
+            this.update(cx, |ws, cx| {
+                ws.settle_job(id, result, finish, cx).ok();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// A job is over: run its finish step, record what happened, and say it in words.
+    fn settle_job(&mut self, id: Id, result: Result<i32>, finish: Finish, cx: &mut Context<Self>) -> Result<String> {
+        let ws = self;
+        // Taken out of `running` by Cancel while the job was going: that is what cancelled means.
+        let cancelled = ws.running.remove(&id).is_none();
+        // Pause took it out of `running` too, but it is not a cancellation: the folder is
+        // left ready to go on from, and the row keeps its Resume button.
+        // Exit code 7: the script stopped on a signal and checkpointed. Pause asks for that,
+        // but so does `docker stop` by hand or a shutting-down machine — a pause either way.
+        let paused = ws.paused.remove(&id) || matches!(result, Ok(code) if code == jobs::md::PAUSED_EXIT);
+        if paused {
+            if let Some(project) = &ws.project {
+                project.set_job_status(id, "paused", Some(&json!({ "paused_at_ns": ws.md_progress_ns(id) }))).ok();
+            }
+            cx.notify();
+            return Ok(match ws.md_progress_ns(id) {
+                Some(ns) => format!("job {id} paused at {ns} ns; Resume carries on from its last checkpoint"),
+                None => format!("job {id} paused; Resume carries on from its last checkpoint"),
+            });
+        }
+        let outcome = match result {
+            _ if cancelled => Err(anyhow!("job {id} was cancelled")),
+            Ok(0) => finish(ws, cx),
+            Ok(code) => {
+                // Say why, in the tool's words, so the person (or the assistant) can act on it.
+                let why = ws
+                    .project
+                    .as_ref()
+                    .and_then(|p| p.job(id).ok().flatten().map(|j| p.job_path(&j).join("log.txt")))
+                    .and_then(|log| std::fs::read_to_string(log).ok())
+                    .and_then(|text| jobs::failure_reason(&text));
+                Err(match why {
+                    Some(why) => anyhow!("job {id} failed: {why} (exit code {code}; full log in jobs/{id}/log.txt)"),
+                    None => anyhow!("job {id} exited with code {code}; see jobs/{id}/log.txt"),
+                })
+            }
+            Err(e) => Err(e),
+        };
+        let (status, stored, reply) = match outcome {
+            Ok((summary, value)) => ("done", value, Ok(summary)),
+            Err(e) => (
+                if cancelled { "cancelled" } else { "failed" },
+                json!({ "error": format!("{e:#}") }),
+                Err(e),
+            ),
+        };
+        if let Some(project) = &ws.project {
+            project.set_job_status(id, status, Some(&stored)).ok();
+        }
+        cx.notify();
+        reply
+    }
+
+    /// How far an MD run has got, from the progress its script keeps.
+    fn md_progress_ns(&self, id: Id) -> Option<f64> {
+        let project = self.project.as_ref()?;
+        let dir = project.job_path(&project.job(id).ok()??);
+        let bytes = std::fs::read(dir.join(jobs::md::PROGRESS_FILE)).ok()?;
+        serde_json::from_slice::<serde_json::Value>(&bytes).ok()?["done_ns"].as_f64()
+    }
+
+    /// Stop a run on purpose, to be taken up again later.
+    ///
+    /// Unlike Cancel, the engine is given time to write its checkpoint, so Resume starts
+    /// from the step it stopped on rather than from the last periodic checkpoint. The job
+    /// folder is left exactly as it is.
+    pub fn pause_job(&mut self, id: Id, cx: &mut Context<Self>) {
+        if let Some(name) = self.running.remove(&id) {
+            self.paused.insert(id);
+            std::thread::spawn(move || {
+                jobs::stop_within(&name, PAUSE_GRACE_S).ok();
+            });
+            cx.notify();
+        }
     }
 
     pub fn cancel_job(&mut self, id: Id, cx: &mut Context<Self>) {
@@ -1920,9 +2005,14 @@ impl Workspace {
             let target = job.params["entity"].as_str().unwrap_or_default();
             let running = self.running.contains_key(&id);
             let status = if running { "running" } else { job.status.as_str() };
+            // A run this app is no longer following: its folder holds the checkpoints to go on from.
+            // "running" counts too: a run started by an earlier app, still going or long dead.
+            let resumable = job.tool == jobs::md::RUN_TOOL
+                && matches!(status, "interrupted" | "cancelled" | "failed" | "running" | "paused");
             let color = match status {
                 "done" => 0x7fd18b,
                 "running" | "queued" => 0x8fb8de,
+                "paused" => 0xd8a657,
                 _ => 0xff9b94,
             };
             let mut row = div().flex().flex_col().gap_0p5().child(
@@ -1938,6 +2028,30 @@ impl Workspace {
                             .gap_1()
                             .items_center()
                             .child(div().text_color(rgb(color)).child(status.to_string()))
+                            // A run of days: see the frames written so far, without waiting for the end.
+                            .when(status == "running" && job.tool == jobs::md::RUN_TOOL, |el| {
+                                el.child(
+                                    Button::new(("snapshot-job", id as usize))
+                                        .tooltip("Load the frames written so far into the scene; the run carries on")
+                                        .label("Frames so far")
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(move |this, _, _, cx| this.snapshot_run_md(id, cx))),
+                                )
+                            })
+                            .when(running && job.tool == jobs::md::RUN_TOOL, |el| {
+                                el.child(
+                                    Button::new(("pause-job", id as usize))
+                                        .tooltip(
+                                            "Stop the run and keep its place: the engine writes a checkpoint first, \
+                                             and Resume carries on from there whenever you come back",
+                                        )
+                                        .label("Pause")
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(move |this, _, _, cx| this.pause_job(id, cx))),
+                                )
+                            })
                             .when(running, |el| {
                                 el.child(
                                     Button::new(("cancel-job", id as usize)).tooltip("Stop this job")
@@ -1946,10 +2060,24 @@ impl Workspace {
                                         .xsmall()
                                         .on_click(cx.listener(move |this, _, _, cx| this.cancel_job(id, cx))),
                                 )
+                            })
+                            // An MD run resumes from its last checkpoint, so one cut short
+                            // (a reboot, a sleeping laptop, a stopped container) carries on
+                            // instead of starting the days again.
+                            .when(!running && resumable, |el| {
+                                el.child(
+                                    Button::new(("resume-job", id as usize))
+                                        .tooltip("Carry on from this run's last checkpoint, in the same folder")
+                                        .label("Resume")
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(move |this, _, _, cx| this.resume_run_md(id, cx))),
+                                )
                             }),
                     ),
             );
-            if running {
+            // "running" without this app following it: a run going on in its own container.
+            if running || status == "running" {
                 let dir = project.job_path(&job);
                 let mut tail = jobs::log_tail(&dir.join("log.txt"), 3);
                 // Before the job starts, the image may be downloading or building.
@@ -1960,6 +2088,19 @@ impl Workspace {
                         .find(|t| !t.trim().is_empty())
                         .map(|t| format!("preparing the tool image: {t}"))
                         .unwrap_or_default();
+                }
+                if job.tool == jobs::md::RUN_TOOL
+                    && let Ok(bytes) = std::fs::read(dir.join(jobs::md::PROGRESS_FILE))
+                    && let Ok(p) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                {
+                    let mut line = format!("{} of {} ns", p["done_ns"], p["total_ns"]);
+                    if let Some(rate) = p["ns_per_day"].as_f64() {
+                        line.push_str(&format!(" · {rate:.0} ns/day"));
+                    }
+                    if let Some(eta) = p["eta_s"].as_f64() {
+                        line.push_str(&format!(" · about {} left", crate::dock_proteins::hours(eta)));
+                    }
+                    row = row.child(div().text_xs().child(line));
                 }
                 if job.tool == "rosetta" && job.params["kind"] == "docking" {
                     let total = job.params["settings"]["decoys"].as_u64().unwrap_or(0) as usize;
