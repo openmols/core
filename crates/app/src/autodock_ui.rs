@@ -177,7 +177,7 @@ impl Workspace {
         std::fs::write(dir.join(autodock::COVALENT_PREP_FILE), autodock::COVALENT_PREP)?;
         let spec = jobs::RunSpec {
             limits: Default::default(),
-            image: jobs::AUTODOCK,
+            image: settings.engine.image(),
             project_root: project.root().to_path_buf(),
             job_dir: job.dir(),
             command,
@@ -206,8 +206,10 @@ impl Workspace {
                 // Vina leaves a flexible residue's energy out of its figure.
                 autodock::parse_vina(&text, !covalent)?
             }
-            Engine::AutoDock4 => {
-                let text = std::fs::read_to_string(dir.join(autodock::AD4_OUT)).context("reading AutoDock4's log")?;
+            // AutoDock-GPU writes the same DLG, pose for pose.
+            Engine::AutoDock4 | Engine::AutoDockGpu => {
+                let text = std::fs::read_to_string(dir.join(autodock::AD4_OUT))
+                    .with_context(|| format!("reading {}'s log", settings.engine.label()))?;
                 autodock::parse_dlg(&text, covalent)?
             }
         };
@@ -219,6 +221,18 @@ impl Workspace {
             &format!("{ligand} poses ({engine})"),
             Some(&format!("autodock:job{job}")),
         )?;
+        self.remember_metadata(
+            entry.id,
+            &project::Metadata::new(project::Kind::Docked, format!("{ligand} docked into {receptor}"))
+                .with_origin(project::Origin::new(&format!("{engine}, job {job}"), "", "", project::now_seconds()))
+                .fact("poses", poses.poses.len().to_string())
+                .fact(
+                    "best score",
+                    poses.poses.first().and_then(|p| p.energy).map(|e| format!("{e:.2} kcal/mol")).unwrap_or_default(),
+                )
+                .fact("what this is", "ranked poses: shape and a score, not evidence that the complex forms")
+                .because(format!("docking {ligand} into {receptor} (job {job})")),
+        );
         let loaded = self
             .add_structure_to_scene(entry.id, cx)
             .map(|index| self.viewer.read(cx).entities()[index].name.clone());
@@ -285,7 +299,8 @@ impl Workspace {
             None => None,
             Some("vina") => Some(Engine::Vina),
             Some("autodock4") => Some(Engine::AutoDock4),
-            Some(other) => anyhow::bail!("engine must be vina or autodock4, not '{other}'"),
+            Some("autodock-gpu" | "autodock_gpu" | "gpu") => Some(Engine::AutoDockGpu),
+            Some(other) => anyhow::bail!("engine must be vina, autodock4 or autodock-gpu, not '{other}'"),
         };
         if let Some(w) = args["warhead"].as_str() {
             anyhow::ensure!(

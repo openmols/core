@@ -4,13 +4,17 @@
 //!
 //! ```text
 //! my-campaign/
-//!   project.db        SQLite: metadata, structures, views, conversations, notes,
-//!                     interaction networks
+//!   project.db        SQLite: structures and what each one is, views,
+//!                     conversations, notes, jobs, interaction networks
 //!   structures/       copies of every structure added to the project
 //! ```
 //!
 //! The crate is UI-agnostic: view state and chat messages are stored as JSON
 //! documents whose schema belongs to the application.
+
+pub mod metadata;
+
+pub use metadata::{Kind, Metadata, Origin};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -129,6 +133,12 @@ pub struct NetworkEntry {
 pub struct Project {
     root: PathBuf,
     db: Connection,
+}
+
+/// Unix seconds, the stamp every row in a project carries. Public so a caller
+/// building a [`Metadata`] record off the UI thread stamps it the same way.
+pub fn now_seconds() -> i64 {
+    now()
 }
 
 fn now() -> i64 {
@@ -250,7 +260,16 @@ impl Project {
                  id INTEGER PRIMARY KEY,
                  title TEXT NOT NULL,
                  data TEXT NOT NULL,
-                 created_at INTEGER NOT NULL);",
+                 created_at INTEGER NOT NULL);
+             -- What each structure is, where it came from and why it is in the
+             -- project (`metadata::Metadata` as JSON). Created on opening an
+             -- older project, so no migration is needed; a structure with no
+             -- row here falls back to what its `source` string implies.
+             CREATE TABLE IF NOT EXISTS structure_metadata(
+                 structure_id INTEGER PRIMARY KEY REFERENCES structures(id) ON DELETE CASCADE,
+                 data TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL);",
         )?;
         let project = Self {
             root: root.to_path_buf(),
@@ -387,6 +406,68 @@ impl Project {
             }
         }
         Ok(())
+    }
+
+    // ------------------------------------------------- structure metadata
+
+    /// Keep what is known about a structure: what it is, where it came from
+    /// and why it is here. Replaces any earlier record for it.
+    pub fn set_structure_metadata(&self, structure: Id, data: &Metadata) -> Result<()> {
+        let now = now();
+        let json = serde_json::to_string(data)?;
+        self.db.execute(
+            "INSERT INTO structure_metadata(structure_id, data, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(structure_id) DO UPDATE SET data = ?2, updated_at = ?3",
+            params![structure, json, now],
+        )?;
+        Ok(())
+    }
+
+    /// What is known about a structure, always answering something.
+    ///
+    /// A structure added before this existed, or by a path that records
+    /// nothing, has no row: its `source` string is then read for as much as it
+    /// implies ([`Metadata::from_source`]), which at least gets the kind right.
+    /// `None` only means there is no such structure.
+    pub fn structure_metadata(&self, structure: Id) -> Result<Option<Metadata>> {
+        let Some(entry) = self.structure(structure)? else {
+            return Ok(None);
+        };
+        let stored: Option<String> = self
+            .db
+            .query_row("SELECT data FROM structure_metadata WHERE structure_id = ?1", [structure], |r| r.get(0))
+            .optional()?;
+        // A record that will not parse (hand-edited, or written by a newer
+        // version) must not hide the structure: fall back as if absent.
+        let parsed = stored.and_then(|s| serde_json::from_str::<Metadata>(&s).ok());
+        Ok(Some(parsed.unwrap_or_else(|| {
+            let mut m = Metadata::from_source(entry.source.as_deref(), entry.added_at);
+            if m.title.is_empty() {
+                m.title = entry.name.clone();
+            }
+            m
+        })))
+    }
+
+    /// Is there a kept record, as opposed to one inferred from the source?
+    /// The UI uses this to offer to fetch the details that were never kept.
+    pub fn has_structure_metadata(&self, structure: Id) -> Result<bool> {
+        Ok(self
+            .db
+            .query_row("SELECT 1 FROM structure_metadata WHERE structure_id = ?1", [structure], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    /// Say why a structure is in the project, keeping everything else known
+    /// about it. Works on a structure that has no record yet: the inferred one
+    /// is kept with the purpose added.
+    pub fn set_structure_purpose(&self, structure: Id, purpose: &str) -> Result<()> {
+        let mut data = self
+            .structure_metadata(structure)?
+            .with_context(|| format!("no structure {structure} in the project"))?;
+        data.purpose = purpose.trim().to_string();
+        self.set_structure_metadata(structure, &data)
     }
 
     // ----------------------------------------------------------- the design
@@ -638,6 +719,17 @@ impl Project {
         Ok(())
     }
 
+    /// Forget a job's result, keeping its status and params.
+    ///
+    /// [`Self::set_job_status`] keeps the old result when it is given none, so
+    /// that a status change never loses one. A paused run that is taken up
+    /// again is the case where the old result is a lie: it says where the run
+    /// stopped, and it has not stopped any more.
+    pub fn clear_job_result(&self, id: Id) -> Result<()> {
+        self.db.execute("UPDATE jobs SET result = NULL WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
     /// Most recent first.
     pub fn jobs(&self) -> Result<Vec<Job>> {
         let mut stmt = self.db.prepare(
@@ -784,6 +876,62 @@ fn unique_path(dir: &Path, file_name: &str) -> PathBuf {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn metadata_is_kept_inferred_or_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Project::create(dir.path().join("c"), "c").unwrap();
+        let fetched = p.add_structure_bytes("8a9l.pdb", b"ATOM", "8A9L", Some("rcsb:8A9L")).unwrap();
+        let mine = p.add_structure_bytes("mine.pdb", b"ATOM", "mine", None).unwrap();
+
+        // Nothing kept yet: the source string is read, and the name stands in
+        // for the title the database would have given.
+        assert!(!p.has_structure_metadata(fetched.id).unwrap());
+        let inferred = p.structure_metadata(fetched.id).unwrap().unwrap();
+        assert_eq!(inferred.kind, Kind::Experiment);
+        assert_eq!(inferred.title, "8A9L");
+        assert_eq!(p.structure_metadata(mine.id).unwrap().unwrap().kind, Kind::Imported);
+
+        // A kept record replaces it, and survives a reopen.
+        let full = Metadata::new(Kind::Experiment, "Alpha-synuclein filament")
+            .with_origin(Origin::new("RCSB PDB", "8A9L", "https://www.rcsb.org/structure/8A9L", 1))
+            .fact("resolution", "2.34 Å");
+        p.set_structure_metadata(fetched.id, &full).unwrap();
+        assert!(p.has_structure_metadata(fetched.id).unwrap());
+
+        // A purpose can be set on a structure that has no record of its own:
+        // the inferred one is kept with the sentence added.
+        p.set_structure_purpose(mine.id, "  the monomer I measured  ").unwrap();
+        let kept = p.structure_metadata(mine.id).unwrap().unwrap();
+        assert_eq!(kept.purpose, "the monomer I measured", "trimmed");
+        assert_eq!(kept.kind, Kind::Imported, "setting a purpose does not change what it is");
+        assert!(p.set_structure_purpose(9999, "nothing").is_err());
+
+        drop(p);
+        let p = Project::open(dir.path().join("c")).unwrap();
+        assert_eq!(p.structure_metadata(fetched.id).unwrap().unwrap(), full);
+        assert_eq!(p.structure_metadata(mine.id).unwrap().unwrap().purpose, "the monomer I measured");
+        assert_eq!(p.structure_metadata(4242).unwrap(), None, "no such structure");
+
+        // Deleting the structure takes its record with it.
+        p.remove_structure(fetched.id).unwrap();
+        assert!(!p.has_structure_metadata(fetched.id).unwrap());
+    }
+
+    #[test]
+    fn an_unreadable_record_falls_back_instead_of_hiding_the_structure() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Project::create(dir.path().join("c"), "c").unwrap();
+        let s = p.add_structure_bytes("x.pdb", b"ATOM", "x", Some("md:job3")).unwrap();
+        p.db
+            .execute(
+                "INSERT INTO structure_metadata(structure_id, data, created_at, updated_at) VALUES (?1, 'not json', 0, 0)",
+                params![s.id],
+            )
+            .unwrap();
+        let m = p.structure_metadata(s.id).unwrap().unwrap();
+        assert_eq!(m.kind, Kind::Simulation);
+    }
 
     #[test]
     fn round_trip() {

@@ -30,7 +30,7 @@ impl JobKind {
             JobKind::Cavities => "Detect cavities (pyKVFinder)",
             JobKind::Ensemble => "Pockets across ensemble (pyKVFinder)",
             JobKind::Dock => "Dock (FRODOCK)",
-            JobKind::AutoDock => "Dock (AutoDock Vina / AutoDock4)",
+            JobKind::AutoDock => "Dock (AutoDock Vina, AutoDock4 or AutoDock-GPU)",
         }
     }
 }
@@ -390,8 +390,15 @@ impl Render for JobDialog {
                     ));
             }
             JobKind::AutoDock => {
+                // AutoDock-GPU is offered only where Docker can reach the GPU: it has
+                // no CPU fallback, so offering it elsewhere would only waste a run.
+                let gpu = self.workspace.upgrade().and_then(|w| w.read(cx).gpu.clone());
+                let mut choices = vec![Engine::Vina, Engine::AutoDock4];
+                if gpu.as_ref().is_some_and(jobs::gpu::Gpu::usable) {
+                    choices.push(Engine::AutoDockGpu);
+                }
                 let mut engines = div().flex().gap_1();
-                for e in [Engine::Vina, Engine::AutoDock4] {
+                for e in choices {
                     let b = Button::new(SharedString::from(format!("ad-engine-{}", e.label()))).tooltip("Docking engine to use")
                         .label(e.label())
                         .xsmall()
@@ -401,9 +408,14 @@ impl Render for JobDialog {
                         }));
                     engines = engines.child(if self.engine == e { b.primary() } else { b });
                 }
+                body = body.child(self.dock_roles(cx)).child(engines);
+                if self.engine == Engine::AutoDockGpu {
+                    body = body.child(div().text_xs().text_color(muted()).child(
+                        "AutoDock-GPU scores with AutoDock4's function on the GPU. An MD run holds the \
+                         same GPU while it lasts, so the two share it and both slow down.",
+                    ));
+                }
                 body = body
-                    .child(self.dock_roles(cx))
-                    .child(engines)
                     .child(Self::label("Search box: centre (Å) and size (Å). Drawn in the viewport; Measure → Docking box can set it from a selection."))
                     .child(div().flex().gap_2().children(self.box_center.iter().map(|i| div().flex_1().child(Input::new(i).small()))))
                     .child(div().flex().gap_2().children(self.box_size.iter().map(|i| div().flex_1().child(Input::new(i).small()))))
@@ -426,6 +438,26 @@ impl Render for JobDialog {
                                 cx.notify();
                             })),
                     );
+                // AutoGrid maps the whole box before docking begins, and its cost grows with
+                // the cube of the box: 60 Å a side on a receptor of 15,000 atoms is over an
+                // hour per atom type, measured here. Vina needs no grids, so this is only for
+                // the two engines that do.
+                if self.engine.needs_grids() {
+                    let widest = self
+                        .box_size
+                        .iter()
+                        .filter_map(|i| i.read(cx).value().trim().parse::<f32>().ok())
+                        .fold(0.0f32, f32::max);
+                    if widest > 30.0 {
+                        body = body.child(div().text_xs().text_color(gpui::rgb(0xd8a657)).child(format!(
+                            "{widest:.0} Å is {} grid points a side at 0.375 Å: AutoGrid writes a map that \
+                             size for every atom type before docking starts, which takes hours. A grid box \
+                             around one site (≤ 30 Å) is what these engines are for; search a whole surface \
+                             with Vina instead.",
+                            (widest / 0.375).ceil() as u32
+                        )));
+                    }
+                }
                 if self.covalent {
                     // Only the groups that can bond to the residue typed above.
                     let residue = self.residue.read(cx).value().to_string();

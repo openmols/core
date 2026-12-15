@@ -28,8 +28,21 @@ structures, move_entity to pose a partner (e.g. as a docking starting position) 
 Cavities, docking poses and split-off ligands are attached to their protein: moving the protein moves them and the docking \
 box with it, so they stay aligned; reset_position puts an object back where it belongs. \
 Each structure arrives in its own file coordinates, so several of them can land on top of each other or far apart: \
-arrange_scene lays them out side by side when the user wants to see them all at once. Do not call it when the \
+tidy_scene lays them out side by side when the user wants to see them all at once. Do not call it when the \
 objects are meant to share a frame (after align_entities, or a complex being built), where their positions are the result. \
+For a bifunctional molecule (ATTEC, PROTAC, glue) the two proteins do not bind each other, so docking asks the wrong \
+question: use place_by_tether, which asks whether a linker of a given length can hold the partner at a site without \
+clashes, and reports which sites are reachable at all. Every object in the scene carries where its position came \
+from, strongest first: as deposited, assembly operators, homology template, superposed, docked, tether search, \
+brought into contact, moved by hand, tidied. Say which when a position matters; never present a docked or tethered \
+pose as an observed one. \
+Every structure in the project also carries what it is and where it came from: structure_metadata gives the title, \
+the kind (experiment, prediction, simulation, docked pose, built, derived), the retrieval date, and the method and \
+resolution or the force field and conditions. Read it before stating what a structure shows, and before docking into \
+or simulating one whose origin you have not checked; a frame of a simulation and a cryo-EM map are not the same claim. \
+The one thing no database holds is why a structure is in this project, so pass `purpose` when you fetch something, \
+and call set_structure_purpose when the user says what they want it for. Never invent a purpose: if it is not known, \
+say it is not recorded, or ask. refresh_metadata fills in what was never kept for a structure added earlier. \
 For protein-protein docking, first call describe_docking_options, then ask the user whether they know where the partners meet \
 (already placed; around a region they can select in the viewer; or unknown). Rosetta refines and scores interfaces well but cannot search \
 very large pairs from scratch, so for those the plan is FRODOCK first and Rosetta on its best poses. Offer configure_protein_docking to \
@@ -70,6 +83,7 @@ pub fn specs() -> Vec<ToolSpec> {
         "cavity_statistics", "refilter_ensemble_pockets",
         "string_network", "string_edge", "load_network_proteins",
         "build_md_system", "run_md", "md_status",
+        "structure_metadata", "set_structure_purpose", "refresh_metadata",
     ];
     for spec in &mut specs {
         if SCENE_LEVEL.contains(&spec.name.as_str()) {
@@ -98,8 +112,11 @@ fn base_specs() -> Vec<ToolSpec> {
     vec![
         spec("get_project_overview", "List the open project's structures, saved views and notes, and which structure is loaded.", no_args()),
         spec("get_structure_info", "Summarise the loaded structure: chains, residue counts, ligands, secondary structure, current representations and selection.", no_args()),
-        spec("fetch_pdb", "Download a structure from the RCSB PDB by 4-character id, add it to the project and load it. PDB format is used where available, falling back to mmCIF only for entries too large for it.",
-            json!({ "type": "object", "properties": { "pdb_id": { "type": "string" } }, "required": ["pdb_id"] })),
+        spec("fetch_pdb", "Download a structure from the RCSB PDB by 4-character id, add it to the project and load it. PDB format is used where available, falling back to mmCIF only for entries too large for it. What the entry is — title, method, resolution, the protein each chain holds, the paper — is kept with it automatically; say in `purpose` why the project needs it, since that is the one thing no database knows.",
+            json!({ "type": "object", "properties": {
+                "pdb_id": { "type": "string" },
+                "purpose": { "type": "string", "description": "Why this structure is being added, in a sentence, e.g. 'the Lewy-fold filament the ATTEC has to bind'. Kept with it and shown in the project." }
+            }, "required": ["pdb_id"] })),
         spec("load_structure", "Replace the whole scene with one project structure.",
             json!({ "type": "object", "properties": { "structure_id": { "type": "integer" } }, "required": ["structure_id"] })),
         spec("add_structure_to_scene", "Add a project structure to the scene as a new entity (keeps the others) and make it active.",
@@ -107,7 +124,36 @@ fn base_specs() -> Vec<ToolSpec> {
         spec("list_entities", "List the entities in the scene with their index, structure, frame count and whether they are moved.", no_args()),
         spec("remove_entity", "Remove one entity from the scene (the active one unless `entity` says otherwise). Objects attached to it stay, detached; the user can undo.", no_args()),
         spec("reset_position", "Put an entity back where it belongs: in its place on the protein it is attached to, or at its file coordinates. What is attached to it comes along.", no_args()),
-        spec("arrange_scene", "Lay the scene out side by side: a grid of the visible objects, in the order they were added, with nothing overlapping, and the camera moved to show them all. Attached results (ligands, cavities, poses) travel with their protein. One undo step. Use it when structures arrive piled up or far apart; not when their relative positions are the point.", no_args()),
+        spec("place_by_tether", "Can a partner protein reach a site on a target on a linker that can be made? Rigid-body search over the partner's placement, scored by clashes with the target, the anchor-to-groove span and buried contacts. Select the receiving groove on the partner first (its residues), and either the warhead's site on the target or pass sites=cavities to try every detected pocket. Reports, per site, whether the partner fits and the shortest linker it would need, and places the partner at the best site unless apply=false. It shows that shape does not rule the geometry out; it is not a predicted complex and carries no affinity.",
+            json!({ "type": "object", "properties": {
+                "partner": { "type": "string", "description": "Entity to place (default: the active one)" },
+                "target": { "type": "string", "description": "Entity it reaches (default: the other visible one)" },
+                "sites": { "type": "string", "enum": ["selection", "cavities"], "description": "Where the warhead sits: the target's selection, or every detected cavity" },
+                "linker_min": { "type": "number", "description": "Shortest span the linker can bridge, Å (default 10)" },
+                "linker_max": { "type": "number", "description": "Longest span, Å (default 25)" },
+                "allowed_clashes": { "type": "integer", "description": "Heavy-atom clashes a pose may still have (default 3: both bodies are rigid here)" },
+                "restarts": { "type": "integer", "description": "Random starts per site, 8-4000 (default 240)" },
+                "seed": { "type": "integer", "description": "Same seed, same answer" },
+                "max_sites": { "type": "integer", "description": "Cavities to try, best first (default 12)" },
+                "apply": { "type": "boolean", "description": "Move the partner to the best pose (default true)" }
+            } })),
+        spec("structure_metadata", "What a project structure is and why it is there: title, kind (experiment, prediction, simulation, docked pose, built, derived), where it came from with the retrieval date, the method and resolution or the force field and conditions, and the recorded purpose. Leave `structure` out for the active one, or pass all=true for every structure in the project. Read this before saying what a structure shows, and before docking into or simulating something whose origin you have not checked.",
+            json!({ "type": "object", "properties": {
+                "structure": { "type": ["integer", "string"], "description": "Structure id or name; default the active entity's structure" },
+                "all": { "type": "boolean", "description": "Summarise every structure in the project instead" }
+            } })),
+        spec("set_structure_purpose", "Record why a structure is in the project, in a sentence. Do this when the user says why they want something, or when you add something on your own initiative. Never invent a purpose: if it is not known, ask the user.",
+            json!({ "type": "object", "properties": {
+                "structure": { "type": ["integer", "string"], "description": "Structure id or name; default the active entity's structure" },
+                "purpose": { "type": "string", "description": "One sentence: what this structure is for in this project" }
+            }, "required": ["purpose"] })),
+        spec("refresh_metadata", "Fetch what the database knows about a structure added before its details were kept (RCSB entries and AlphaFold models). The recorded purpose survives. The record says the file was downloaded on its original date, not today, since the entry may have been revised since. For a file the user downloaded by hand and dragged in, whose source is a path on their disk, pass pdb_id or accession to say which entry it holds.",
+            json!({ "type": "object", "properties": {
+                "structure": { "type": ["integer", "string"], "description": "Structure id or name; default the active entity's structure" },
+                "pdb_id": { "type": "string", "description": "The RCSB entry this file holds, when its source does not say (e.g. 8A9L)" },
+                "accession": { "type": "string", "description": "The UniProt accession, for an AlphaFold model whose source does not say" }
+            } })),
+        spec("tidy_scene", "Lay the scene out side by side: a grid of the visible objects, in the order they were added, with nothing overlapping, and the camera moved to show them all. Attached results (ligands, cavities, poses) travel with their protein. One undo step. Use it when structures arrive piled up or far apart; not when their relative positions are the point.", no_args()),
         spec("search_pubmed", "Search the literature in PubMed. Returns title, journal, year, authors, DOI and the start of the abstract for each match, with the PMID to cite. Only the query text is sent to NCBI: use public terms, never private project details. Use PubMed field tags to narrow (\"KRAS[Title] AND covalent\").",
             json!({ "type": "object", "properties": {
                 "query": { "type": "string" },
@@ -152,7 +198,10 @@ fn base_specs() -> Vec<ToolSpec> {
                 "offset": { "type": "integer", "description": "Character to start from, for the next part of a long page (default 0)" }
             }, "required": ["url"] })),
         spec("fetch_alphafold", "Download the AlphaFold database's predicted structure for a UniProt accession, keep it in the project and add it to the scene. Use when there is no experimental structure. Reports the mean pLDDT confidence; regions below 50 are usually disordered.",
-            json!({ "type": "object", "properties": { "accession": { "type": "string", "description": "e.g. Q9BYF1" } }, "required": ["accession"] })),
+            json!({ "type": "object", "properties": {
+                "accession": { "type": "string", "description": "e.g. Q9BYF1" },
+                "purpose": { "type": "string", "description": "Why this model is being added, in a sentence. Kept with it and shown in the project." }
+            }, "required": ["accession"] })),
         spec("string_network", "Find a protein's interaction partners in STRING (string-db.org) and the links among them, with each link's evidence in seven channels (experiments, databases, text mining, co-expression, neighborhood, gene fusion, co-occurrence). Name the protein by a project structure (structure_id, plus chain for a complex), a UniProt accession or a gene name. Partners come with their UniProt accessions. The network is kept in the project and drawn in the Network tab. Only the protein's identifier is sent to STRING and UniProt.",
             json!({ "type": "object", "properties": {
                 "structure_id": { "type": "integer", "description": "A project structure from the PDB or AlphaFold" },
@@ -298,11 +347,11 @@ fn base_specs() -> Vec<ToolSpec> {
                 "top_n": { "type": "integer", "description": "How many clustered poses to keep (default 10)" },
                 "around_ligand": { "type": "boolean", "description": "Local docking: search only around the ligand's current position" }
             }, "required": ["receptor", "ligand"] })),
-        spec("run_autodock", "Dock a small molecule into a receptor with AutoDock Vina or AutoDock4 (Docker; minutes). Uses the docking box if one is set (set_dock_box), else a box around the ligand. With covalent_residue (Cys, Lys, Ser or Tyr, e.g. A:CYS:481) the ligand is bonded to that residue through its warhead and docked as a flexible side chain; covalent poses carry no energy. Warheads: acrylamide, vinylsulfonamide and chloroacetamide (Cys, Lys), sulfonylfluoride (Lys, Ser, Tyr), aldehyde (Lys, as an imine). Poses load as frames of one entity, best first, and are listed by list_docking_poses.",
+        spec("run_autodock", "Dock a small molecule into a receptor with AutoDock Vina, AutoDock4 or AutoDock-GPU (Docker; minutes). Uses the docking box if one is set (set_dock_box), else a box around the ligand. With covalent_residue (Cys, Lys, Ser or Tyr, e.g. A:CYS:481) the ligand is bonded to that residue through its warhead and docked as a flexible side chain; covalent poses carry no energy. Warheads: acrylamide, vinylsulfonamide and chloroacetamide (Cys, Lys), sulfonylfluoride (Lys, Ser, Tyr), aldehyde (Lys, as an imine). Poses load as frames of one entity, best first, and are listed by list_docking_poses.",
             json!({ "type": "object", "properties": {
                 "receptor": { "type": "string", "description": "Entity name or index of the protein" },
                 "ligand": { "type": "string", "description": "Entity name or index of the small molecule" },
-                "engine": { "type": "string", "enum": ["vina", "autodock4"], "description": "Default: the last one used" },
+                "engine": { "type": "string", "enum": ["vina", "autodock4", "autodock-gpu"], "description": "Default: the last one used. autodock-gpu is AutoDock4's scoring function on the GPU: much faster, but only where Docker can reach an NVIDIA GPU, and it cannot dock covalently or score a pose as it stands" },
                 "exhaustiveness": { "type": "integer", "description": "Vina search effort (default 8; 32 for a careful run)" },
                 "num_modes": { "type": "integer", "description": "Poses to keep (Vina) or independent runs (AutoDock4)" },
                 "covalent_residue": { "type": "string", "description": "Receptor Cys/Lys/Ser/Tyr as chain:NAME:number, e.g. A:CYS:481 or A:SER:195, for covalent docking" },
@@ -534,7 +583,11 @@ impl Workspace {
                 out.push_str("structures:\n");
                 for s in project.structures()? {
                     let mark = if in_scene.contains(&Some(s.id)) { " [in scene]" } else { "" };
-                    let _ = writeln!(out, "  id={} {} ({}){mark}", s.id, s.name, s.source.as_deref().unwrap_or("file"));
+                    let about = project.structure_metadata(s.id)?.unwrap_or_default();
+                    let _ = writeln!(out, "  id={} {} — {}{mark}", s.id, s.name, about.describe());
+                    if !about.purpose.is_empty() {
+                        let _ = writeln!(out, "      why: {}", about.purpose);
+                    }
                 }
                 out.push_str("views:\n");
                 for v in project.views()? {
@@ -694,10 +747,14 @@ impl Workspace {
                 viewer.update(cx, |v, cx| v.reset_position(index, cx));
                 Ok(format!("{} is back in its place", viewer.read(cx).entities()[index].name))
             }
-            "arrange_scene" => {
-                let placed = viewer.update(cx, |v, cx| v.arrange_scene(cx));
+            "place_by_tether" => self.place_by_tether(args, cx),
+            "structure_metadata" => self.structure_metadata_tool(args, cx),
+            "set_structure_purpose" => self.set_structure_purpose_tool(args, cx),
+            "refresh_metadata" => self.refresh_metadata_tool(args, cx),
+            "tidy_scene" => {
+                let placed = viewer.update(cx, |v, cx| v.tidy_scene(cx));
                 let names: Vec<String> =
-                    viewer.read(cx).arrangeable().iter().map(|&i| viewer.read(cx).entities()[i].name.clone()).collect();
+                    viewer.read(cx).tidyable().iter().map(|&i| viewer.read(cx).entities()[i].name.clone()).collect();
                 Ok(match placed {
                     0 => "nothing to arrange: the scene holds one object at most".to_string(),
                     n => format!("{n} objects laid out side by side, in this order: {}", names.join(", ")),
@@ -929,6 +986,7 @@ impl Workspace {
         bytes: &[u8],
         extension: &str,
         label: Option<&str>,
+        about: &project::Metadata,
         cx: &mut Context<Self>,
     ) -> Result<(String, Id)> {
         let project = self.project.as_ref().context("no project is open — ask the user to create one first")?;
@@ -939,13 +997,15 @@ impl Workspace {
             label.unwrap_or(&id),
             Some(&format!("rcsb:{id}")),
         )?;
+        self.remember_metadata(entry.id, about);
         self.add_structure_to_scene(entry.id, cx)?;
         let viewer = self.viewer.read(cx);
         let s = viewer.structure().context("structure failed to load")?;
         Ok((
             format!(
-                "added {id} as structure id={} and to the scene as the active entity\n{}",
+                "added {id} as structure id={} and to the scene as the active entity\n{}\n{}",
                 entry.id,
+                about.report(),
                 structure_info(s, viewer.components(), viewer.selection())
             ),
             entry.id,

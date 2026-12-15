@@ -1222,6 +1222,15 @@ impl Workspace {
             &format!("{} on {} (Rosetta)", ctx.ligand, ctx.receptor),
             Some(&format!("rosetta:job{job}")),
         )?;
+        self.remember_metadata(
+            entry.id,
+            &project::Metadata::new(project::Kind::Docked, format!("{} on {} (Rosetta)", ctx.ligand, ctx.receptor))
+                .with_origin(project::Origin::new(&format!("{engine}, job {job}"), "", "", project::now_seconds()))
+                .fact("decoys kept", kept.to_string())
+                .fact("best interface score", decoys.first().map(|d| format!("I_sc {:.1}", d.i_sc)).unwrap_or_default())
+                .fact("what this is", "ranked poses: shape and a score, not evidence that the complex forms")
+                .because(format!("docking {} onto {} (job {job})", ctx.ligand, ctx.receptor)),
+        );
         let rows: Vec<PoseJson> = decoys
             .iter()
             .take(kept)

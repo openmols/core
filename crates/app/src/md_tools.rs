@@ -409,6 +409,7 @@ impl Workspace {
                 }
                 None => project.add_structure_bytes(&format!("{}.pdb", slug(&title)), &topology, &title, Some(&source))?,
             };
+            self.remember_md_metadata(entry.id, id, None, &format!("the frames MD job {id} has written so far"));
             let path = project.structure_path(&entry);
             std::fs::copy(dir.join(md::TRAJECTORY), path.with_extension("dcd")).context("copying the trajectory")?;
             let note = std::fs::read(dir.join("snapshot.json"))
@@ -438,6 +439,10 @@ impl Workspace {
         match self.prepare_resume_run_md(id) {
             Ok((spec_run, name, from)) => {
                 self.status = Some(format!("Resuming MD job {id}{from}…"));
+                // It is not paused any more, so the note saying where it paused must go.
+                if let Some(project) = &self.project {
+                    project.clear_job_result(id).ok();
+                }
                 // The receiver is for callers that wait; resuming from the panel does not.
                 let _rx = self.run_job(id, spec_run, Box::new(move |ws, cx| ws.finish_run_md(id, name, cx)), cx);
             }
@@ -498,6 +503,7 @@ impl Workspace {
         let topology = std::fs::read(dir.join(md::TRAJECTORY_TOPOLOGY)).context("the run wrote no trajectory topology")?;
         let title = format!("{name} MD");
         let entry = project.add_structure_bytes(&format!("{}.pdb", slug(&title)), &topology, &title, Some(&format!("md:job{job}")))?;
+        self.remember_md_metadata(entry.id, job, Some(&run), &format!("the trajectory of MD job {job}"));
         // The trajectory sits beside its topology, where the loader looks for it.
         let path = project.structure_path(&entry);
         std::fs::copy(dir.join(md::TRAJECTORY), path.with_extension("dcd")).context("copying the trajectory into the project")?;

@@ -50,6 +50,10 @@ pub struct ToolImage {
     pub registry: Option<&'static str>,
     pub dockerfile: &'static str,
     pub gpu: bool,
+    /// The tool only runs on the GPU: there is no CPU fallback, so a job must
+    /// be refused rather than started without one. GROMACS and OpenMM, by
+    /// contrast, simply run slower on the CPU.
+    pub gpu_only: bool,
     /// Platform to pull, e.g. `linux/amd64`; `None` takes the machine's own
     /// (the image must then publish one for it).
     pub platform: Option<&'static str>,
@@ -77,6 +81,7 @@ pub const PYKVFINDER: ToolImage = ToolImage {
     registry: Some("ghcr.io/openmols/pykvfinder:1"),
     dockerfile: include_str!("../../../docker/pykvfinder/Dockerfile"),
     gpu: false,
+    gpu_only: false,
     platform: Some("linux/amd64"),
     licence: None,
     download_mb: None,
@@ -91,6 +96,7 @@ pub const FRODOCK: ToolImage = ToolImage {
     registry: Some("ghcr.io/openmols/frodock:1"),
     dockerfile: include_str!("../../../docker/frodock/Dockerfile"),
     gpu: false,
+    gpu_only: false,
     platform: Some("linux/amd64"),
     licence: None,
     download_mb: None,
@@ -105,11 +111,31 @@ pub const AUTODOCK: ToolImage = ToolImage {
     registry: Some("ghcr.io/openmols/autodock:1"),
     dockerfile: include_str!("../../../docker/autodock/Dockerfile"),
     gpu: false,
+    gpu_only: false,
     platform: Some("linux/amd64"),
     licence: None,
     download_mb: None,
     needs_context: false,
     description: "AutoDock Vina and AutoDock4 docking, with covalent (flexible side-chain) docking (Apache-2.0 / GPL-2.0)",
+};
+
+/// AutoDock-GPU: the same preparation as [`AUTODOCK`], with AutoDock4's scoring
+/// function run on the GPU. Needs an NVIDIA GPU Docker can reach
+/// ([`gpu::detect`]); without one `docker run --gpus all` refuses outright, so
+/// the app must check before offering it.
+pub const AUTODOCK_GPU: ToolImage = ToolImage {
+    tool: "autodock-gpu",
+    label: "AutoDock-GPU",
+    tag: "openmols/autodock-gpu:1",
+    registry: Some("ghcr.io/openmols/autodock-gpu:1"),
+    dockerfile: include_str!("../../../docker/autodock-gpu/Dockerfile"),
+    gpu: true,
+    gpu_only: true,
+    platform: Some("linux/amd64"),
+    licence: None,
+    download_mb: Some(2000),
+    needs_context: false,
+    description: "AutoDock4 scoring on the GPU, for screening many molecules against one site (Apache-2.0 / GPL-2.0)",
 };
 
 /// Rosetta, from RosettaCommons' own image. Pinned to a weekly release so a
@@ -121,6 +147,7 @@ pub const ROSETTA: ToolImage = ToolImage {
     registry: Some("rosettacommons/rosetta:serial-420"),
     dockerfile: "",
     gpu: false,
+    gpu_only: false,
     // Published for amd64 and arm64: Apple-silicon Macs run it natively.
     platform: None,
     licence: Some(Licence {
@@ -136,7 +163,8 @@ pub const ROSETTA: ToolImage = ToolImage {
 };
 
 /// Images openmols builds and publishes itself.
-pub const TOOLS: &[ToolImage] = &[PYKVFINDER, FRODOCK, AUTODOCK, md::MD_BUILD, md::MD_MARTINI, md::CALVADOS, md::MD_RUN];
+pub const TOOLS: &[ToolImage] =
+    &[PYKVFINDER, FRODOCK, AUTODOCK, AUTODOCK_GPU, md::MD_BUILD, md::MD_MARTINI, md::CALVADOS, md::MD_RUN];
 
 /// Images published by others, pulled from their registry, never ours.
 pub const THIRD_PARTY: &[ToolImage] = &[ROSETTA];

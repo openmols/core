@@ -34,6 +34,8 @@ struct Selected {
     can_split: bool,
     /// Objects in the scene that could be laid out side by side.
     loose: usize,
+    /// Why the object is where it is.
+    placement: crate::placement::Placement,
     /// A flat 2D drawing that needs a 3D shape.
     flat: bool,
     frame: usize,
@@ -61,7 +63,8 @@ fn selected(viewer: &Viewer) -> Option<Selected> {
         offset: viewer.is_offset(index),
         protein: ca_count(s) >= MIN_PAIRS,
         can_split: has_ligand && has_polymer,
-        loose: viewer.arrangeable().len(),
+        loose: viewer.tidyable().len(),
+        placement: viewer.placement(index).cloned().unwrap_or_default(),
         flat: molecule::sdf::is_flat(s),
         frame: e.frame,
         frames: s.frame_count(),
@@ -379,6 +382,7 @@ impl Workspace {
         if s.followers > 0 {
             about.push(format!("{} attached", s.followers));
         }
+        about.push(s.placement.describe());
         let title = div()
             .flex()
             .items_center()
@@ -386,6 +390,9 @@ impl Workspace {
             .text_xs()
             .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(s.name.clone()))
             .child(div().text_color(muted()).child(about.join(" · ")))
+            .when(!s.placement.source.is_measured(), |d| {
+                d.child(div().text_color(rgb(0xd8a657)).child("model"))
+            })
             .when(s.offset, |d| {
                 d.child(div().text_color(rgb(0xd8a657)).child(match &s.leader {
                     Some(leader) => format!("● moved away from its place on {leader}"),
@@ -435,7 +442,7 @@ impl Workspace {
                         ),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.viewer.update(cx, |v, cx| v.arrange_scene(cx));
+                        this.viewer.update(cx, |v, cx| v.tidy_scene(cx));
                     })),
                 )
             })

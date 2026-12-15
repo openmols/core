@@ -63,6 +63,8 @@ pub struct Workspace {
     pub(crate) help_open: bool,
     /// The structure whose row asks "Remove?".
     pub(crate) confirm_remove: Option<Id>,
+    /// The structure whose row is showing what it is and why it is here.
+    pub(crate) about_open: Option<Id>,
     /// Tools are being run from a script (`OPENMOLS_TOOL_SCRIPT`): nobody is
     /// there to answer a question, so anything that would ask is refused.
     pub(crate) unattended: bool,
@@ -247,6 +249,7 @@ overlap 0.6")
             bar_menu: None,
             help_open: false,
             confirm_remove: None,
+            about_open: None,
             unattended: false,
             status: None,
             docker: None,
@@ -598,6 +601,12 @@ overlap 0.6")
         };
         let name = viewer.entities()[receptor].name.clone();
         self.viewer.update(cx, |v, cx| v.attach_result(index, receptor, origin.home, cx));
+        if matches!(job.tool.as_str(), "frodock" | "rosetta" | "autodock") {
+            let evidence = format!("{} job {}, placed on {name}", job.tool, origin.job);
+            let placement = crate::placement::Placement::new(crate::placement::Source::Docked, evidence)
+                .with_score("a ranked pose: shape and score only, no evidence a complex forms");
+            self.viewer.update(cx, |v, cx| v.set_placement(index, placement, cx));
+        }
         origin.assumed.then(|| {
             format!(
                 "Job #{} did not record where {name} was; the result is placed as if it had not been moved then.",
@@ -612,6 +621,13 @@ overlap 0.6")
         let index = self
             .viewer
             .update(cx, |v, cx| v.add_structure(structure, Some(id), cx));
+        let source = self
+            .project
+            .as_ref()
+            .and_then(|p| p.structure(id).ok().flatten())
+            .and_then(|s| s.source);
+        let placement = crate::placement::from_source(source.as_deref());
+        self.viewer.update(cx, |v, cx| v.set_placement(index, placement, cx));
         let flat = crate::add_molecule::flat_note(&self.viewer.read(cx).entities()[index].structure);
         if let Some(note) = self.link_result(index, id, cx).or(flat) {
             self.status = Some(note);
@@ -734,13 +750,22 @@ overlap 0.6")
     /// Write an entity's posed coordinates into the project as a new structure.
     pub fn export_pose(&mut self, index: usize, cx: &mut Context<Self>) -> Result<String> {
         let project = self.project.as_ref().context("no project is open")?;
-        let (name, text) = {
+        let (name, source_id, text) = {
             let viewer = self.viewer.read(cx);
             let entity = viewer.entities().get(index).context("no such entity")?;
             (
                 entity.name.clone(),
-                molecule::write_pdb(&entity.structure, entity.transform, |_| true),
+                entity.structure_id,
+                entity.placement.remarks() + &molecule::write_pdb(&entity.structure, entity.transform, |_| true),
             )
+        };
+        // What the exported file holds, not only where it was put: a pose
+        // leaving the project is the copy most likely to be read by someone
+        // with no access to the project at all.
+        let about = source_id.and_then(|id| project.structure_metadata(id).ok().flatten());
+        let text = match &about {
+            Some(about) => about.remarks() + &text,
+            None => text,
         };
         let slug: String = name
             .chars()
@@ -752,6 +777,13 @@ overlap 0.6")
             &format!("{name} (posed)"),
             Some(&format!("pose:{name}")),
         )?;
+        // The pose is a new structure, and what it is depends on what it was
+        // made from: the exported copy of a measured structure is still a
+        // model the moment it has been moved.
+        let mut posed = about.unwrap_or_default();
+        posed.kind = project::Kind::Derived;
+        posed.title = format!("{name}, as posed in the scene");
+        self.remember_metadata(entry.id, &posed);
         cx.notify();
         Ok(format!("exported {name} as structure id={} ({})", entry.id, entry.file))
     }
@@ -780,6 +812,7 @@ overlap 0.6")
                 frame: 0,
                 visible: true,
                 link: None,
+                placement: crate::placement::Placement::file(),
             });
         }
         let mut loaded = Vec::new();
@@ -863,6 +896,51 @@ overlap 0.6")
     // ---------------------------------------------------------------- render
 
     /// The objects in the scene, each followed by what is attached to it.
+    /// What a structure is, under its row in the Project tab: the title the
+    /// source gave it, where it came from, every fact kept about it, and why
+    /// it is in the project. A structure whose coordinates are a model says so
+    /// in amber, because that is the thing most easily forgotten about a file
+    /// that looks exactly like a measured one.
+    fn render_about(about: &project::Metadata, entry: &project::StructureEntry) -> gpui::Div {
+        let mut block = div().flex().flex_col().gap_1().mx_2().mb_1().px_2().py_1().rounded_md().bg(rgb(0x23262e));
+        if !about.title.is_empty() && about.title != entry.name {
+            block = block.child(div().text_xs().text_color(rgb(0xe8eefc)).child(about.title.clone()));
+        }
+        let mut line = div().flex().gap_1().items_center().child(
+            div().text_xs().text_color(muted()).child(about.kind.label()),
+        );
+        if !about.kind.is_measured() {
+            line = line.child(
+                div()
+                    .text_xs()
+                    .px_1()
+                    .rounded_sm()
+                    .bg(rgb(0x3a3220))
+                    .text_color(rgb(0xd8a657))
+                    .child("model, not an observation"),
+            );
+        }
+        block = block.child(line);
+        if let Some(origin) = &about.origin {
+            let described = origin.describe();
+            if !described.is_empty() {
+                block = block.child(div().text_xs().text_color(muted()).child(format!("from {described}")));
+            }
+        }
+        for fact in &about.facts {
+            block = block.child(div().text_xs().text_color(muted()).child(format!("{}: {}", fact.label, fact.value)));
+        }
+        block = block.child(div().text_xs().text_color(muted()).child(format!("file: {}", entry.file)));
+        block.child(if about.purpose.is_empty() {
+            div()
+                .text_xs()
+                .text_color(rgb(0x8a8f98))
+                .child("Why it is here: not recorded. Tell the assistant, and it will keep it with the structure.")
+        } else {
+            div().text_xs().text_color(rgb(0xcfd6e4)).child(format!("Why it is here: {}", about.purpose))
+        })
+    }
+
     fn render_scene_section(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let viewer = self.viewer.read(cx);
         let active = viewer.active_index();
@@ -1120,14 +1198,13 @@ overlap 0.6")
             let mut structures = section_body();
             for entry in project.structures().unwrap_or_default() {
                 let id = entry.id;
-                let label = match &entry.source {
-                    _ if self.loading.contains_key(&id) => format!("{}  ·  reading…", entry.name),
-                    _ if self.load_queue.iter().any(|(q, _)| *q == id) => {
-                        format!("{}  ·  queued", entry.name)
-                    }
-                    Some(src) if src.starts_with("rcsb:") => format!("{}  ·  PDB", entry.name),
-                    Some(src) if src.starts_with("pose:") => format!("{}  ·  pose", entry.name),
-                    _ => entry.name.clone(),
+                let about = project.structure_metadata(id).ok().flatten().unwrap_or_default();
+                let label = if self.loading.contains_key(&id) {
+                    format!("{}  ·  reading…", entry.name)
+                } else if self.load_queue.iter().any(|(q, _)| *q == id) {
+                    format!("{}  ·  queued", entry.name)
+                } else {
+                    format!("{}  ·  {}", entry.name, about.kind.label())
                 };
                 if self.confirm_remove == Some(id) {
                     structures = structures.child(
@@ -1189,6 +1266,17 @@ overlap 0.6")
                                 })),
                         )
                         .child(
+                            Button::new(("about-structure", id as usize))
+                                .label("i")
+                                .ghost()
+                                .xsmall()
+                                .tooltip("What this is, where it came from, and why it is in the project")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.about_open = (this.about_open != Some(id)).then_some(id);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
                             Button::new(("remove-structure", id as usize))
                                 .label("×")
                                 .ghost()
@@ -1200,6 +1288,9 @@ overlap 0.6")
                                 })),
                         ),
                 );
+                if self.about_open == Some(id) {
+                    structures = structures.child(Self::render_about(&about, &entry));
+                }
             }
             structures = structures
                 .child(

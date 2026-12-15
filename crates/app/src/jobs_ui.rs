@@ -319,6 +319,18 @@ impl Workspace {
         if spec.image.gpu
             && let Some(gpu @ jobs::gpu::Gpu::Unavailable(_)) = &self.gpu
         {
+            // Some tools have no CPU to fall back to: say so instead of
+            // starting a container that can only fail.
+            if spec.image.gpu_only {
+                let why = format!("{} cannot run here: {}", spec.image.label, gpu.describe());
+                if let Some(project) = &self.project {
+                    project.set_job_status(id, "failed", Some(&json!({ "error": why.clone() }))).ok();
+                }
+                self.status = Some(why.clone());
+                let _ = tx.send(Err(anyhow!(why)));
+                cx.notify();
+                return rx;
+            }
             spec.image.gpu = false;
             let note = gpu.describe();
             std::fs::create_dir_all(spec.host_dir()).ok();
@@ -344,7 +356,7 @@ impl Workspace {
                     }
                     let code = jobs::run(&worker_spec)?;
                     // Not detected yet (or Docker changed): if Docker refused the GPU, run on the CPU.
-                    if code != 0 && worker_spec.image.gpu {
+                    if code != 0 && worker_spec.image.gpu && !worker_spec.image.gpu_only {
                         let log = std::fs::read_to_string(worker_spec.log_path()).unwrap_or_default();
                         if let Some(why) = jobs::gpu::driver_error(&log) {
                             let mut cpu = worker_spec.clone();
@@ -580,6 +592,14 @@ impl Workspace {
             &cavity_name,
             Some(&format!("kvfinder:job{job}")),
         )?;
+        self.remember_metadata(
+            entry.id,
+            &project::Metadata::new(project::Kind::Derived, format!("cavities detected in {receptor}"))
+                .with_origin(project::Origin::new(&format!("pyKVFinder, job {job}"), "", "", project::now_seconds()))
+                .fact("cavities", cavities.len().to_string())
+                .fact("what this is", "a grid of points filling each detected cavity, not atoms")
+                .because(format!("the cavities of {receptor}, for picking a site")),
+        );
         let index = self.add_structure_to_scene(entry.id, cx)?;
         let entity_name = self.viewer.read(cx).entities()[index].name.clone();
         self.viewer.update(cx, |v, cx| {

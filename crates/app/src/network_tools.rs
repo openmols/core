@@ -372,6 +372,9 @@ fn coverage_words(chains: &str, length: u64) -> Option<String> {
 struct Wanted {
     name: String,
     accession: Option<String>,
+    /// Why it is being added, kept with the structure: a partner downloaded
+    /// from a network is meaningless six weeks later without it.
+    purpose: String,
 }
 
 /// `load_network_proteins`: the partners' structures, downloaded into the project and the scene.
@@ -387,7 +390,18 @@ pub(crate) async fn load_network_proteins(workspace: &WeakEntity<Workspace>, arg
                     .map(|name| net.find(name).with_context(|| format!("'{name}' is not in network id={id}")))
                     .collect::<Result<Vec<_>>>()?,
             };
-            Ok((id, wanted.into_iter().map(|n| Wanted { name: n.name.clone(), accession: n.uniprot.clone() }).collect()))
+            let query = net.query_node().name.clone();
+            Ok((
+                id,
+                wanted
+                    .into_iter()
+                    .map(|n| Wanted {
+                        name: n.name.clone(),
+                        accession: n.uniprot.clone(),
+                        purpose: format!("a STRING interaction partner of {query} (network id={id})"),
+                    })
+                    .collect(),
+            ))
         })
         .map_err(|_| closed())??;
     let mut report = Vec::new();
@@ -445,7 +459,7 @@ async fn load_one(workspace: &WeakEntity<Workspace>, w: &Wanted, source: Structu
     match use_pdb {
         Some(pdb) => {
             let label = format!("{} ({})", w.name, pdb.id);
-            let (text, id) = fetch_pdb_into(workspace, &pdb.id, Some(&label), cx).await?;
+            let (text, id) = fetch_pdb_into(workspace, &pdb.id, Some(&label), Some(&w.purpose), cx).await?;
             let first = text.lines().next().unwrap_or_default().to_string();
             let coverage = coverage_words(&pdb.chains, length).map(|c| format!("; {c}")).unwrap_or_default();
             Ok((
@@ -460,7 +474,7 @@ async fn load_one(workspace: &WeakEntity<Workspace>, w: &Wanted, source: Structu
             ))
         }
         None => {
-            let (text, id) = fetch_alphafold_into(workspace, &acc, cx).await?;
+            let (text, id) = fetch_alphafold_into(workspace, &acc, Some(&w.purpose), cx).await?;
             Ok((text.lines().next().unwrap_or_default().to_string(), id))
         }
     }

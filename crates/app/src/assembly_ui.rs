@@ -69,6 +69,15 @@ impl Workspace {
         let name = format!("{} assembly {}", entry.name, chosen.id);
         let file = format!("{}_assembly{}.pdb", crate::add_molecule::slug(&entry.name), crate::add_molecule::slug(&chosen.id));
         let saved = project.add_structure_bytes(&file, pdb.as_bytes(), &name, Some(&format!("assembly:{id}:{}", chosen.id)))?;
+        self.remember_metadata(
+            saved.id,
+            &project::Metadata::new(project::Kind::Assembly, format!("{} — {}", entry.name, chosen.id))
+                .with_origin(project::Origin::new("deposited symmetry operators", &chosen.id, "", project::now_seconds()))
+                .fact("built from", format!("structure id={id} ({})", entry.name))
+                .fact("copies", chosen.copies().to_string())
+                .fact("chains", chains.to_string())
+                .because(format!("the {} assembly of {}, built from the deposited operators", chosen.id, entry.name)),
+        );
 
         // Results that followed the deposited model follow the assembly.
         let followers = self.viewer.read(cx).follower_links(index);

@@ -9,7 +9,8 @@
 //!
 //! Everything the panels and the LLM tools need is a public method here.
 
-use crate::arrange;
+use crate::placement::{Placement, Source};
+use crate::tidy;
 use crate::annotations::{self, Annotation, AtomRef, BoxAnchor, MeasureMode};
 use crate::links::{self, Link};
 use crate::torsion::{self, Torsion};
@@ -47,6 +48,8 @@ pub struct ViewerEntity {
     volume_dirty: bool,
     /// What this object follows when that moves.
     pub link: Option<Link>,
+    /// Why this object is where it is.
+    pub placement: Placement,
     geometry_dirty: bool,
 }
 
@@ -76,6 +79,7 @@ impl ViewerEntity {
             selection: Vec::new(),
             transform: self.transform,
             visible: self.visible,
+            placement: self.placement.clone(),
             frame: self.frame,
             volume: None,
             volume_dirty: false,
@@ -136,6 +140,10 @@ pub struct EntityState {
     pub visible: bool,
     #[serde(default)]
     pub link: Option<Link>,
+    /// Why the object is where it is. Missing in views saved before placements existed,
+    /// which then read as "as deposited".
+    #[serde(default)]
+    pub placement: Placement,
 }
 
 fn yes() -> bool {
@@ -576,6 +584,7 @@ impl Viewer {
             volume: None,
             volume_dirty: false,
             link: None,
+            placement: Placement::file(),
             geometry_dirty: true,
         });
         let index = self.entities.len() - 1;
@@ -887,7 +896,7 @@ impl Viewer {
 
     /// The world bounding sphere of `index` and everything attached to it,
     /// which moves with it.
-    fn group_sphere(&self, index: usize) -> arrange::Item {
+    fn group_sphere(&self, index: usize) -> tidy::Item {
         let members: Vec<(Vec3, f32)> = std::iter::once(index)
             .chain(links::followers(&self.entities, index))
             .filter_map(|i| self.entities.get(i))
@@ -903,12 +912,12 @@ impl Viewer {
         }
         let center = (lo + hi) * 0.5;
         let radius = members.iter().fold(0.0f32, |m, (c, r)| m.max(c.distance(center) + r));
-        arrange::Item { center, radius: radius.max(1.0) }
+        tidy::Item { center, radius: radius.max(1.0) }
     }
 
-    /// The objects [`Self::arrange_scene`] would place: the visible ones that
-    /// nothing else carries. Fewer than two means there is nothing to tidy.
-    pub fn arrangeable(&self) -> Vec<usize> {
+    /// The objects [`Self::tidy_scene`] would place: the visible ones that nothing else
+    /// carries. Fewer than two means there is nothing to tidy.
+    pub fn tidyable(&self) -> Vec<usize> {
         (0..self.entities.len())
             .filter(|&i| self.entities[i].visible && links::leader_of(&self.entities, i).is_none())
             .collect()
@@ -920,13 +929,13 @@ impl Viewer {
     /// Each object keeps whatever is attached to it — a docked ligand stays in
     /// its pocket, a cavity on its protein. Hidden objects are left alone, and
     /// so is a scene with nothing to separate. Returns how many moved.
-    pub fn arrange_scene(&mut self, cx: &mut Context<Self>) -> usize {
-        let groups = self.arrangeable();
+    pub fn tidy_scene(&mut self, cx: &mut Context<Self>) -> usize {
+        let groups = self.tidyable();
         if groups.len() < 2 {
             return 0;
         }
-        let items: Vec<arrange::Item> = groups.iter().map(|&i| self.group_sphere(i)).collect();
-        let places = arrange::grid(&items);
+        let items: Vec<tidy::Item> = groups.iter().map(|&i| self.group_sphere(i)).collect();
+        let places = tidy::grid(&items);
         let before: Vec<(String, Mat4)> = self.entities.iter().map(|e| (e.name.clone(), e.transform)).collect();
         for ((&group, item), place) in groups.iter().zip(&items).zip(places) {
             let to = Mat4::from_translation(place - item.center) * self.entities[group].transform;
@@ -935,10 +944,26 @@ impl Viewer {
             }
         }
         self.record_move(before);
+        for &group in &groups {
+            // A grid is a way of seeing the scene, and the object now says so.
+            self.entities[group].placement = Placement::tidied();
+        }
         self.reset_camera();
         cx.emit(ViewerEvent::SceneChanged);
         cx.notify();
         groups.len()
+    }
+
+    /// Record why an object is where it is. Called by whatever moved it.
+    pub fn set_placement(&mut self, index: usize, placement: Placement, cx: &mut Context<Self>) {
+        if let Some(e) = self.entities.get_mut(index) {
+            e.placement = placement;
+            cx.notify();
+        }
+    }
+
+    pub fn placement(&self, index: usize) -> Option<&Placement> {
+        self.entities.get(index).map(|e| &e.placement)
     }
 
     pub fn is_offset(&self, index: usize) -> bool {
@@ -1148,8 +1173,15 @@ impl Viewer {
             self.entities.get(target).ok_or_else(|| anyhow::anyhow!("no entity {target}"))?,
         );
         let fit = molecule::align::align(&m.structure, m.transform, &t.structure, t.transform, options)?;
+        let onto = t.name.clone();
         let new = fit.transform * m.transform;
         self.set_transform(mobile, new, cx);
+        self.set_placement(
+            mobile,
+            Placement::new(Source::Superposed, format!("onto {onto}"))
+                .with_score(format!("{:.2} Å over {} of {} pairs", fit.rmsd, fit.n_aligned, fit.n_pairs)),
+            cx,
+        );
         Ok(fit)
     }
 
@@ -1560,6 +1592,7 @@ impl Viewer {
                     frame: e.frame,
                     visible: e.visible,
                     link: e.link.clone(),
+                    placement: e.placement.clone(),
                     }
                 })
                 .collect(),
@@ -1580,6 +1613,7 @@ impl Viewer {
             e.selection = state.selection.clone();
             e.visible = state.visible;
             e.link = state.link.clone();
+            e.placement = state.placement.clone();
         }
         self.set_frame(index, state.frame, cx);
         self.mark(index);
@@ -1685,6 +1719,11 @@ impl Viewer {
 
     fn confirm_pose(&mut self, cx: &mut Context<Self>) {
         if let Some(pose) = self.pose.take() {
+            for (name, _) in &pose.start {
+                if let Some(e) = self.entities.iter_mut().find(|e| &e.name == name) {
+                    e.placement = Placement::manual();
+                }
+            }
             self.record_move(pose.start);
             cx.emit(ViewerEvent::SceneChanged);
             cx.notify();

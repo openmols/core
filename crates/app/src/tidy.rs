@@ -1,6 +1,10 @@
 //! Tidying the scene: where each object goes when the objects should sit side
 //! by side instead of wherever their files happen to put them.
 //!
+//! This is a way of seeing a scene, not a statement about it. Anything that places an
+//! object because of evidence belongs elsewhere; objects laid out here are marked
+//! [`crate::placement::Source::Tidied`], which says exactly that.
+//!
 //! Every structure arrives in its own coordinates. Two crystal structures both
 //! near the origin interpenetrate; an MD system written in a box sits hundreds
 //! of ångström away from them. Neither is a statement about the science, so the

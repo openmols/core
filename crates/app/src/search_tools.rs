@@ -196,7 +196,13 @@ pub fn run_search(name: &str, args: &Value) -> Result<String> {
 
 impl Workspace {
     /// Last step of `fetch_alphafold`: keep the model in the project and show it.
-    pub fn add_alphafold_model(&mut self, p: &alphafold::Prediction, pdb: &str, cx: &mut Context<Self>) -> Result<(String, project::Id)> {
+    pub fn add_alphafold_model(
+        &mut self,
+        p: &alphafold::Prediction,
+        pdb: &str,
+        purpose: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<(String, project::Id)> {
         let project = self.project.as_ref().context("no project is open: ask the user to create one first")?;
         let label = p.gene.clone().unwrap_or_else(|| p.accession.clone());
         let entry = project.add_structure_bytes(
@@ -205,6 +211,11 @@ impl Workspace {
             &format!("{label} (AlphaFold)"),
             Some(&format!("alphafold:{}", p.accession)),
         )?;
+        let mut about = crate::metadata_tools::from_alphafold(p, project::now_seconds());
+        if let Some(purpose) = purpose.map(str::trim).filter(|p| !p.is_empty()) {
+            about.purpose = purpose.to_string();
+        }
+        self.remember_metadata(entry.id, &about);
         let index = self.add_structure_to_scene(entry.id, cx)?;
         let v = self.viewer.read(cx);
         let s = &v.entities()[index].structure;

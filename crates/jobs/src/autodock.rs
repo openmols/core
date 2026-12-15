@@ -30,6 +30,8 @@ pub const SCORE_OUT: &str = "score.txt";
 /// The pose a local minimisation settles on.
 pub const MINIMISED_OUT: &str = "minimised.pdbqt";
 pub const AD4_OUT: &str = "lig.dlg";
+/// AutoDock-GPU's binary, built for 128 work items per group.
+pub const GPU_BINARY: &str = "autodock_gpu_128wi";
 pub const COVALENT_PREP_FILE: &str = "covalent_prep.py";
 pub const COVALENT_PREP: &str = include_str!("covalent_prep.py");
 
@@ -39,6 +41,9 @@ pub enum Engine {
     #[default]
     Vina,
     AutoDock4,
+    /// AutoDock4's scoring function on the GPU: the same grids, searched far
+    /// faster, which is what makes screening a library possible.
+    AutoDockGpu,
 }
 
 impl Engine {
@@ -46,6 +51,23 @@ impl Engine {
         match self {
             Engine::Vina => "AutoDock Vina",
             Engine::AutoDock4 => "AutoDock4",
+            Engine::AutoDockGpu => "AutoDock-GPU",
+        }
+    }
+
+    /// Whether the run needs AutoGrid's maps of the box (the AD4 scoring
+    /// function reads them; Vina computes its own as it goes).
+    pub fn needs_grids(self) -> bool {
+        matches!(self, Engine::AutoDock4 | Engine::AutoDockGpu)
+    }
+
+    /// The image that runs it. The GPU one is a superset of the CPU one, but
+    /// it is only pulled when it is asked for: it is larger, and Docker
+    /// refuses to start it at all on a computer without a usable GPU.
+    pub fn image(self) -> crate::ToolImage {
+        match self {
+            Engine::AutoDockGpu => crate::AUTODOCK_GPU,
+            _ => crate::AUTODOCK,
         }
     }
 }
@@ -247,6 +269,18 @@ pub fn command(s: &Settings) -> Result<String> {
         Some(c) => Some((c.parse()?, c)),
         None => None,
     };
+    if s.engine == Engine::AutoDockGpu {
+        // Both are in AutoDock-GPU, but neither has been tested here, and a
+        // docking result nobody has checked is worse than one nobody can run.
+        anyhow::ensure!(
+            s.covalent.is_none(),
+            "covalent docking is not available on the GPU yet: run it on AutoDock4"
+        );
+        anyhow::ensure!(
+            s.run == Run::Dock,
+            "the GPU engine only searches: score or minimise a pose with Vina instead"
+        );
+    }
 
     let mut steps = vec![
         "fail() { echo \"AutoDock step failed: $1\" >&2; exit 1; }".to_string(),
@@ -260,7 +294,7 @@ pub fn command(s: &Settings) -> Result<String> {
         "mk_prepare_receptor.py -i {RECEPTOR} -o rec -p -v -x --default_altloc A \
          --box_center {cx:.3} {cy:.3} {cz:.3} --box_size {sx:.2} {sy:.2} {sz:.2}"
     );
-    if s.engine == Engine::AutoDock4 {
+    if s.engine.needs_grids() {
         receptor.push_str(" -g");
     }
     if let Some(((chain, number), _)) = &covalent {
@@ -386,6 +420,36 @@ pub fn command(s: &Settings) -> Result<String> {
             ));
             steps.push(format!("autodock4 -p lig.dpf -l {AD4_OUT} || fail 'AutoDock4'"));
             steps.push(format!("need {AD4_OUT} 'AutoDock4 result'"));
+        }
+        // The same grids as AutoDock4, searched on the GPU. No DPF: the search
+        // settings are command-line arguments, and the Lamarckian GA's own
+        // parameters are left at the program's defaults, which is what every
+        // published AutoDock-GPU benchmark uses.
+        Engine::AutoDockGpu => {
+            steps.push("autogrid4 -p rec.gpf -l rec.glg || fail 'AutoGrid'".into());
+            steps.push("need rec.maps.fld 'grid maps'".into());
+            // A missing map is the one failure the grids can hand it, and its
+            // own message for that names a file, not an atom type.
+            steps.push(
+                "types=$(awk '/^(ATOM|HETATM)/{print $NF}' ligand.pdbqt | sort -u | tr '\n' ' ')".into(),
+            );
+            steps.push(
+                "for t in $types; do [ -s \"rec.$t.map\" ] || \
+                 fail \"the receptor grid has no map for atom type $t\"; done"
+                    .into(),
+            );
+            // 128 work items per group suits every card this image is built for.
+            // --heuristics 0 so the evaluations asked for are the evaluations
+            // run: left on, AutoDock-GPU picks its own number from the ligand
+            // and a run would not match the AutoDock4 run it is compared with.
+            // Its automatic stop stays on, and only ends a run that has converged.
+            steps.push(format!(
+                "{GPU_BINARY} --ffile rec.maps.fld --lfile ligand.pdbqt --nrun {} --heuristics 0 --nev {} \
+                 --resnam lig --xmloutput 0 || fail 'AutoDock-GPU'",
+                s.num_modes.max(1),
+                s.ad4_evals.max(10_000)
+            ));
+            steps.push(format!("need {AD4_OUT} 'AutoDock-GPU result'"));
         }
     }
     steps.push("echo done".into());
@@ -677,6 +741,49 @@ mod tests {
         assert!(ad4.contains(" -g ") || ad4.contains(" -g\n") || ad4.contains("-g ||"));
         assert!(ad4.contains("autogrid4") && ad4.contains("autodock4 -p lig.dpf"));
         assert!(ad4.contains("about 1.000 2.000 3.000"));
+    }
+
+    #[test]
+    fn the_gpu_engine_docks_on_the_same_grids_without_a_dpf() {
+        let s = Settings { engine: Engine::AutoDockGpu, num_modes: 20, ad4_evals: 3_000_000, ..Default::default() };
+        let gpu = command(&s).unwrap();
+        // The receptor half is the AutoDock4 one, grids and all.
+        assert!(gpu.contains("mk_prepare_receptor.py") && gpu.contains(" -g ") && gpu.contains("autogrid4 -p rec.gpf"));
+        assert!(gpu.contains("mk_prepare_ligand.py"));
+        // The search half is not: no DPF, and the settings are arguments.
+        assert!(!gpu.contains("lig.dpf") && !gpu.contains("autodock4 -p"));
+        assert!(gpu.contains(&format!(
+            "{GPU_BINARY} --ffile rec.maps.fld --lfile ligand.pdbqt --nrun 20 --heuristics 0 --nev 3000000"
+        )));
+        assert!(gpu.contains(&format!("need {AD4_OUT}")));
+        // A missing grid map is reported as the atom type it is for.
+        assert!(gpu.contains("no map for atom type"));
+    }
+
+    #[test]
+    fn the_gpu_engine_says_what_it_cannot_do_instead_of_guessing() {
+        let covalent = Settings {
+            engine: Engine::AutoDockGpu,
+            covalent: Some(Covalent { residue: "A:CYS:481".into(), warhead: Warhead::Acrylamide }),
+            ..Default::default()
+        };
+        assert!(command(&covalent).unwrap_err().to_string().contains("covalent docking is not available on the GPU"));
+        let scoring = Settings { engine: Engine::AutoDockGpu, run: Run::Score, ..Default::default() };
+        assert!(command(&scoring).unwrap_err().to_string().contains("only searches"));
+        // The same two run on AutoDock4 and Vina as before.
+        assert!(command(&Settings { engine: Engine::AutoDock4, ..covalent.clone() }).is_ok());
+        assert!(command(&Settings { engine: Engine::Vina, ..scoring }).is_ok());
+    }
+
+    #[test]
+    fn only_the_gpu_engine_asks_for_the_gpu_image() {
+        assert_eq!(Engine::AutoDockGpu.image().tool, crate::AUTODOCK_GPU.tool);
+        assert!(Engine::AutoDockGpu.image().gpu && Engine::AutoDockGpu.image().gpu_only);
+        for e in [Engine::Vina, Engine::AutoDock4] {
+            assert_eq!(e.image().tool, crate::AUTODOCK.tool);
+            assert!(!e.image().gpu);
+        }
+        assert!(Engine::AutoDock4.needs_grids() && Engine::AutoDockGpu.needs_grids() && !Engine::Vina.needs_grids());
     }
 
     /// Searching, scoring and minimising share the whole preparation pipeline

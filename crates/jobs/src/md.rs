@@ -34,6 +34,7 @@ pub const MD_BUILD: ToolImage = ToolImage {
     registry: Some("ghcr.io/openmols/md-build:1"),
     dockerfile: include_str!("../../../docker/md-build/Dockerfile"),
     gpu: false,
+    gpu_only: false,
     platform: Some("linux/amd64"),
     licence: None,
     download_mb: Some(1200),
@@ -48,6 +49,7 @@ pub const MD_MARTINI: ToolImage = ToolImage {
     registry: Some("ghcr.io/openmols/md-martini:1"),
     dockerfile: include_str!("../../../docker/md-martini/Dockerfile"),
     gpu: false,
+    gpu_only: false,
     platform: Some("linux/amd64"),
     licence: None,
     download_mb: Some(400),
@@ -62,6 +64,7 @@ pub const CALVADOS: ToolImage = ToolImage {
     registry: Some("ghcr.io/openmols/calvados:1"),
     dockerfile: include_str!("../../../docker/calvados/Dockerfile"),
     gpu: false,
+    gpu_only: false,
     platform: Some("linux/amd64"),
     licence: None,
     download_mb: Some(500),
@@ -77,6 +80,7 @@ pub const MD_RUN: ToolImage = ToolImage {
     registry: Some("ghcr.io/openmols/md-run:1"),
     dockerfile: include_str!("../../../docker/md-run/Dockerfile"),
     gpu: true,
+    gpu_only: false,
     platform: Some("linux/amd64"),
     licence: None,
     download_mb: Some(2500),
@@ -102,12 +106,31 @@ pub enum Resolution {
     Calvados,
 }
 
+impl Resolution {
+    pub fn name(self) -> &'static str {
+        match self {
+            Resolution::AllAtom => "all-atom",
+            Resolution::Martini3 => "Martini 3",
+            Resolution::Calvados => "CALVADOS",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Engine {
     #[default]
     Gromacs,
     Openmm,
+}
+
+impl Engine {
+    pub fn name(self) -> &'static str {
+        match self {
+            Engine::Gromacs => "GROMACS",
+            Engine::Openmm => "OpenMM",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -147,6 +170,18 @@ pub enum Water {
     Opc,
     Tip4pEw,
     Spce,
+}
+
+impl Water {
+    pub fn name(self) -> &'static str {
+        match self {
+            Water::Tip3p => "TIP3P",
+            Water::Tip3pCharmm => "TIP3P (CHARMM)",
+            Water::Opc => "OPC",
+            Water::Tip4pEw => "TIP4P-Ew",
+            Water::Spce => "SPC/E",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]

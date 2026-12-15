@@ -19,6 +19,7 @@ pub mod secondary;
 pub mod smallcif;
 pub mod fragments;
 pub mod topology;
+pub mod tether;
 
 use anyhow::{Context, Result, bail};
 use glam::Vec3;

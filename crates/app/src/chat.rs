@@ -175,7 +175,8 @@ pub(crate) async fn call_tool(
             if accession.is_empty() {
                 return Err(anyhow::anyhow!("accession is required: a UniProt accession such as Q9BYF1 (search_uniprot finds one)"));
             }
-            fetch_alphafold_into(workspace, &accession, cx).await.map(|(text, _)| text)
+            let purpose = args["purpose"].as_str().map(str::to_string);
+            fetch_alphafold_into(workspace, &accession, purpose.as_deref(), cx).await.map(|(text, _)| text)
         }
         "string_network" => crate::network_tools::string_network(workspace, args, cx).await,
         "string_edge" => crate::network_tools::string_edge(workspace, args, cx).await,
@@ -197,25 +198,50 @@ pub(crate) async fn call_tool(
             if id.trim().is_empty() {
                 return Err(anyhow::anyhow!("pdb_id is required: a 4-character PDB id such as 1HSG"));
             }
-            fetch_pdb_into(workspace, &id, None, cx).await.map(|(text, _)| text)
+            let purpose = args["purpose"].as_str().map(str::to_string);
+            fetch_pdb_into(workspace, &id, None, purpose.as_deref(), cx).await.map(|(text, _)| text)
         }
         _ => workspace.update(cx, |ws, cx| ws.run_tool(name, args, cx)).unwrap_or_else(|_| Err(closed())),
     }
 }
 
 /// Download a PDB entry off the UI thread, then keep it in the project and add
-/// it to the scene. `label` names it (default: the id). Returns the report and
-/// the new structure's id.
+/// it to the scene. `label` names it (default: the id), `purpose` says why it
+/// is wanted. Returns the report and the new structure's id.
+///
+/// What the entry *is* — the title, the method, the resolution, the chains'
+/// proteins, the paper — is fetched in the same off-thread step and kept with
+/// the file, since a coordinate file alone is unreadable a month later. Those
+/// two requests are best-effort: a structure is still worth having when the
+/// metadata endpoint is down, so a failure there leaves a thin record (what
+/// the source string implies) rather than failing the download.
 pub(crate) async fn fetch_pdb_into(
     workspace: &WeakEntity<Workspace>,
     pdb_id: &str,
     label: Option<&str>,
+    purpose: Option<&str>,
     cx: &mut gpui::AsyncApp,
 ) -> anyhow::Result<(String, project::Id)> {
     let download_id = pdb_id.to_string();
-    let (bytes, extension) = blocking(move || tools::download_pdb(&download_id)).await?;
+    let (bytes, extension, about) = blocking(move || {
+        let (bytes, extension) = tools::download_pdb(&download_id)?;
+        let about = sources::rcsb::entry(&download_id).ok().map(|e| {
+            let chains = sources::rcsb::uniprot_for_chains(&download_id).unwrap_or_default();
+            crate::metadata_tools::from_rcsb(&e, &chains, project::now_seconds())
+        });
+        Ok::<_, anyhow::Error>((bytes, extension, about))
+    })
+    .await?;
+    // No metadata fetched: still keep a record, so the purpose is not lost and
+    // the entry can be refreshed later.
+    let mut about = about.unwrap_or_else(|| {
+        project::Metadata::from_source(Some(&format!("rcsb:{}", pdb_id.trim().to_uppercase())), project::now_seconds())
+    });
+    if let Some(purpose) = purpose.map(str::trim).filter(|p| !p.is_empty()) {
+        about.purpose = purpose.to_string();
+    }
     workspace
-        .update(cx, |ws, cx| ws.add_downloaded_structure(pdb_id, &bytes, extension, label, cx))
+        .update(cx, |ws, cx| ws.add_downloaded_structure(pdb_id, &bytes, extension, label, &about, cx))
         .unwrap_or_else(|_| Err(anyhow::anyhow!("workspace closed")))
 }
 
@@ -224,6 +250,7 @@ pub(crate) async fn fetch_pdb_into(
 pub(crate) async fn fetch_alphafold_into(
     workspace: &WeakEntity<Workspace>,
     accession: &str,
+    purpose: Option<&str>,
     cx: &mut gpui::AsyncApp,
 ) -> anyhow::Result<(String, project::Id)> {
     let accession = accession.to_string();
@@ -234,7 +261,7 @@ pub(crate) async fn fetch_alphafold_into(
     })
     .await?;
     workspace
-        .update(cx, |ws, cx| ws.add_alphafold_model(&p, &pdb, cx))
+        .update(cx, |ws, cx| ws.add_alphafold_model(&p, &pdb, purpose, cx))
         .unwrap_or_else(|_| Err(anyhow::anyhow!("workspace closed")))
 }
 

@@ -11,6 +11,7 @@ on:
     paths:
       - "docker/pykvfinder/**"
       - "docker/autodock/**"
+      - "docker/autodock-gpu/**"
       - "docker/md-build/**"
       - "docker/md-martini/**"
       - "docker/calvados/**"
@@ -21,6 +22,7 @@ on:
     paths:
       - "docker/pykvfinder/**"
       - "docker/autodock/**"
+      - "docker/autodock-gpu/**"
       - "docker/md-build/**"
       - "docker/md-martini/**"
       - "docker/calvados/**"
@@ -42,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [pykvfinder, autodock, md-build, md-martini, calvados, md-run]
+        image: [pykvfinder, autodock, autodock-gpu, md-build, md-martini, calvados, md-run]
     steps:
       - uses: actions/checkout@v4
 
